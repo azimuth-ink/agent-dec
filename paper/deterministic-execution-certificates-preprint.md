@@ -181,7 +181,7 @@ The trust question for LLM agents in consequential domains will not be settled b
 
 ## Data & Code Availability
 
-The agent-dec open specification, JSON Schema, signed worked example, and reference verifier accompany this paper at https://github.com/azimuth-ink/agent-dec and are archived on Zenodo (DOI minted at release). Code: Apache-2.0. Paper: CC0 1.0 (public-domain dedication), deposited as a defensive publication establishing prior art.
+The agent-dec open specification, JSON Schema, signed worked example, and reference verifier accompany this paper at https://github.com/azimuth-ink/agent-dec and are archived on Zenodo (concept DOI 10.5281/zenodo.21524087, resolving to the latest version). Code: Apache-2.0. Paper: CC0 1.0 (public-domain dedication), deposited as a defensive publication establishing prior art.
 
 ## Acknowledgments
 
