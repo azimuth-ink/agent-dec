@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this specification or tooling, please cite it as below."
+title: "agent-dec: Deterministic Execution Certificates for Hybrid LLM-Agent Workflows"
+type: software
+authors:
+  - family-names: Gray
+    given-names: Jeff
+    orcid: "https://orcid.org/0009-0005-6796-6576"
+    affiliation: Independent
+version: 0.1.0
+date-released: 2026-07-19
+license: Apache-2.0
+repository-code: "https://github.com/azimuth-ink/agent-dec"
+url: "https://azimuth.ink"
+keywords:
+  - LLM agents
+  - auditability
+  - attestation
+  - provenance
+  - AI governance
+  - verifiable computation

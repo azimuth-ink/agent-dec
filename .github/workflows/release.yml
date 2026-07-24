@@ -1,0 +1,35 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Gates
+        run: |
+          pip install jsonschema pyyaml cryptography
+          python3 tools/verify_dec.py
+          python3 tools/authority_demo.py
+          python3 tools/check_topology.py
+      - name: Build source archive
+        run: git archive --format=zip -o "agent-dec-${GITHUB_REF_NAME}.zip" HEAD
+      - name: Build paper PDF
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0
+          pip install weasyprint markdown
+          python3 tools/typeset_paper.py paper/deterministic-execution-certificates-preprint.md "deterministic-execution-certificates-defensive-publication-${GITHUB_REF_NAME}.pdf"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+            "agent-dec-${GITHUB_REF_NAME}.zip" \
+            "deterministic-execution-certificates-defensive-publication-${GITHUB_REF_NAME}.pdf" \
+            paper/deterministic-execution-certificates-preprint.md

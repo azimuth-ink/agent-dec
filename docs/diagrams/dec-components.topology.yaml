@@ -1,0 +1,27 @@
+# Governed component topology for agent-dec, expressed in the companion
+# FlowBind diagram language (diagram.spec/v0.1). Schema vendored alongside
+# (diagram.schema.json) from github.com/azimuth-ink/flowbind, Apache-2.0,
+# same author. Validated in CI by tools/check_topology.py.
+apiVersion: diagram.spec/v0.1
+kind: Topology
+metadata:
+  id: dec-components
+  name: "DEC reference implementation — components"
+  version: 0.1.0
+  owner: agent-dec
+nodes:
+  - { id: runtime,   component: agent.runtime,          label: "Agent runtime",      group: operator, position: { x: 0,   y: 120 } }
+  - { id: authority, component: dec.issuing-authority,  label: "Issuing authority",  group: operator, position: { x: 230, y: 120 } }
+  - { id: registry,  component: dec.method-registry,    label: "Method registry",    group: operator, position: { x: 230, y: 0 } }
+  - { id: keys,      component: dec.key-provider,       label: "Key provider (KMS)", group: operator, position: { x: 230, y: 240 } }
+  - { id: store,     component: dec.certificate-store,  label: "Certificate store",  group: operator, position: { x: 460, y: 120 } }
+  - { id: bundle,    component: dec.trust-bundle,       label: "Trust bundle",       group: published, position: { x: 460, y: 240 } }
+  - { id: verifier,  component: dec.verifier,           label: "Verifier (offline)", group: relying,  position: { x: 690, y: 180 } }
+edges:
+  - { id: e1, from: runtime,   to: authority, label: "step boundary" }
+  - { id: e2, from: authority, to: registry,  label: "policy lookup" }
+  - { id: e3, from: authority, to: keys,      label: "sign" }
+  - { id: e4, from: authority, to: store,     label: "issued certs" }
+  - { id: e5, from: authority, to: bundle,    label: "publish keys" }
+  - { id: e6, from: store,     to: verifier,  label: "certificates" }
+  - { id: e7, from: bundle,    to: verifier,  label: "key resolution" }

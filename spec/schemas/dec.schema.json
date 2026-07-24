@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://azimuth.ink/schemas/dec/v0.1/dec.schema.json",
+  "title": "Deterministic Execution Certificate v0.1",
+  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785); the reference tooling uses a JCS-compatible subset (sorted keys, minimal separators, UTF-8) sufficient for this schema's value types. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
+  "oneOf": [
+    { "$ref": "#/$defs/stepCertificate" },
+    { "$ref": "#/$defs/runCertificate" }
+  ],
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "rfc3339": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$" },
+    "issuer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "key_id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 253 },
+        "key_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "value"],
+      "properties": {
+        "alg": { "const": "Ed25519" },
+        "value": { "type": "string", "contentEncoding": "base64", "minLength": 1 }
+      }
+    },
+    "commitment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commitment", "scheme"],
+      "properties": {
+        "commitment": { "$ref": "#/$defs/sha256" },
+        "scheme": { "enum": ["salted-jcs-sha256", "jcs-sha256", "raw-sha256"] }
+      }
+    },
+    "stepCertificate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dec_version", "subject", "method", "inputs", "outputs", "environment", "evidence", "chain", "issuer", "issued_at", "signature"],
+      "properties": {
+        "dec_version": { "const": "0.1" },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["run_id", "step_id", "class"],
+          "properties": {
+            "run_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
+            "step_id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+            "class": {
+              "enum": ["ND0", "ND1", "ND2", "ND3"],
+              "description": "ND0 deterministic | ND1 bounded selection | ND2 constrained generation | ND3 open generation."
+            }
+          }
+        },
+        "method": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ref", "version", "digest"],
+          "properties": {
+            "ref": { "type": "string", "pattern": "^[a-z0-9._/-]{1,200}$" },
+            "version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+            "digest": { "$ref": "#/$defs/sha256" }
+          }
+        },
+        "inputs": { "$ref": "#/$defs/commitment" },
+        "outputs": { "$ref": "#/$defs/commitment" },
+        "environment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["image_digest", "runtime"],
+          "properties": {
+            "image_digest": { "$ref": "#/$defs/sha256" },
+            "runtime": { "type": "string", "maxLength": 128 },
+            "model": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "version"],
+              "properties": {
+                "id": { "type": "string", "maxLength": 128 },
+                "version": { "type": "string", "maxLength": 128 },
+                "params": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+                    "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "seed": { "type": "integer" },
+                    "max_tokens": { "type": "integer", "minimum": 1 }
+                  }
+                }
+              },
+              "description": "Required for levels ND1–ND3 (enforced by the verifier); absent for ND0."
+            }
+          }
+        },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "detail"],
+          "properties": {
+            "type": { "enum": ["replay_recipe", "selection_record", "conformance_report", "trace_ref"] },
+            "detail": { "type": "object" }
+          },
+          "description": "Level-appropriate evidence: ND0 replay_recipe {runtime_constraints, replay: bit|tolerance}; ND1 selection_record {candidate_set_digest, selection_commitment}; ND2/ND3 conformance_report {contract, suite_digest, probes:{runs, agreement}, freshness}."
+        },
+        "chain": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["position", "prev"],
+          "properties": {
+            "position": { "type": "integer", "minimum": 1 },
+            "prev": {
+              "oneOf": [ { "$ref": "#/$defs/sha256" }, { "const": "genesis" } ],
+              "description": "sha256 digest of the canonical SIGNED predecessor certificate; 'genesis' for position 1."
+            }
+          }
+        },
+        "issuer": { "$ref": "#/$defs/issuer" },
+        "issued_at": { "$ref": "#/$defs/rfc3339" },
+        "expires_at": { "$ref": "#/$defs/rfc3339" },
+        "signature": { "$ref": "#/$defs/signature" }
+      }
+    },
+    "runCertificate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dec_version", "kind", "subject", "manifest", "head", "time_bounds", "issuer", "issued_at", "signature"],
+      "properties": {
+        "dec_version": { "const": "0.1" },
+        "kind": { "const": "run" },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["run_id"],
+          "properties": { "run_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" } }
+        },
+        "manifest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["agent_version", "steps"],
+          "properties": {
+            "agent_version": { "type": "string", "maxLength": 128 },
+            "steps": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["step_id", "class", "cert_digest"],
+                "properties": {
+                  "step_id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+                  "class": { "enum": ["ND0", "ND1", "ND2", "ND3"] },
+                  "cert_digest": { "$ref": "#/$defs/sha256" }
+                }
+              }
+            }
+          }
+        },
+        "head": { "$ref": "#/$defs/sha256", "description": "Digest of the final step certificate (chain head)." },
+        "time_bounds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["start", "end"],
+          "properties": {
+            "start": { "$ref": "#/$defs/rfc3339" },
+            "end": { "$ref": "#/$defs/rfc3339" }
+          }
+        },
+        "transparency_log": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "log_id": { "type": "string", "maxLength": 253 },
+            "entry_ref": { "type": "string", "maxLength": 512 }
+          }
+        },
+        "issuer": { "$ref": "#/$defs/issuer" },
+        "issued_at": { "$ref": "#/$defs/rfc3339" },
+        "signature": { "$ref": "#/$defs/signature" }
+      }
+    }
+  }
+}

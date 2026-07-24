@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" font-family="Liberation Sans, DejaVu Sans, sans-serif">
+  <defs>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444"/>
+    </marker>
+  </defs>
+
+  <!-- trust boundary -->
+  <line x1="470" y1="14" x2="470" y2="300" stroke="#999" stroke-width="1" stroke-dasharray="6,4"/>
+  <text x="462" y="26" font-size="9" text-anchor="end" fill="#666">operator</text>
+  <text x="478" y="26" font-size="9" fill="#666">relying party</text>
+
+  <!-- agent runtime -->
+  <rect x="16" y="120" width="112" height="46" rx="6" fill="#f4f4f1" stroke="#777"/>
+  <text x="72" y="139" font-size="11" font-weight="bold" text-anchor="middle" fill="#333">Agent runtime</text>
+  <text x="72" y="154" font-size="8.5" text-anchor="middle" fill="#555">step boundary wrapper</text>
+  <line x1="128" y1="143" x2="166" y2="143" stroke="#444" stroke-width="1.2" marker-end="url(#a2)"/>
+
+  <!-- authority -->
+  <rect x="168" y="78" width="182" height="130" rx="6" fill="#eef1f6" stroke="#17457a" stroke-width="1.4"/>
+  <text x="259" y="96" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#17457a">Issuing authority</text>
+  <rect x="178" y="104" width="162" height="20" rx="3" fill="#ffffff" stroke="#b9c4d6"/>
+  <text x="186" y="118" font-size="8.8" fill="#333">1  assemble · chain fields (own state)</text>
+  <rect x="178" y="128" width="162" height="20" rx="3" fill="#ffffff" stroke="#b9c4d6"/>
+  <text x="186" y="142" font-size="8.8" fill="#333">2  policy gate: registry · levels · schema</text>
+  <rect x="178" y="152" width="162" height="20" rx="3" fill="#ffffff" stroke="#b9c4d6"/>
+  <text x="186" y="166" font-size="8.8" fill="#333">3  sign (Ed25519 via key provider)</text>
+  <text x="259" y="196" font-size="8.3" text-anchor="middle" fill="#8a4a2a">refusal returns a reason → caller may degrade claim</text>
+
+  <!-- registry above -->
+  <rect x="188" y="18" width="142" height="34" rx="5" fill="#f4f4f1" stroke="#777"/>
+  <text x="259" y="32" font-size="9.5" font-weight="bold" text-anchor="middle" fill="#333">Method registry</text>
+  <text x="259" y="45" font-size="8.3" text-anchor="middle" fill="#555">digest → det-runtime profile</text>
+  <line x1="259" y1="78" x2="259" y2="52" stroke="#444" stroke-width="1" marker-end="url(#a2)"/>
+
+  <!-- key provider below -->
+  <rect x="188" y="238" width="142" height="34" rx="5" fill="#f4f4f1" stroke="#777"/>
+  <text x="259" y="252" font-size="9.5" font-weight="bold" text-anchor="middle" fill="#333">Key provider</text>
+  <text x="259" y="265" font-size="8.3" text-anchor="middle" fill="#555">dev: files · prod: KMS/HSM</text>
+  <line x1="259" y1="208" x2="259" y2="236" stroke="#444" stroke-width="1" marker-end="url(#a2)"/>
+
+  <!-- outputs: cert store and bundle -->
+  <rect x="376" y="84" width="82" height="40" rx="5" fill="#f4f4f1" stroke="#777"/>
+  <text x="417" y="100" font-size="9" font-weight="bold" text-anchor="middle" fill="#333">Certificate</text>
+  <text x="417" y="112" font-size="9" font-weight="bold" text-anchor="middle" fill="#333">store</text>
+  <line x1="350" y1="104" x2="374" y2="104" stroke="#444" stroke-width="1.2" marker-end="url(#a2)"/>
+
+  <rect x="376" y="168" width="82" height="40" rx="5" fill="#f4f4f1" stroke="#777"/>
+  <text x="417" y="184" font-size="9" font-weight="bold" text-anchor="middle" fill="#333">Trust bundle</text>
+  <text x="417" y="197" font-size="8" text-anchor="middle" fill="#555">keys · status · windows</text>
+  <line x1="350" y1="188" x2="374" y2="188" stroke="#444" stroke-width="1.2" marker-end="url(#a2)"/>
+
+  <!-- verifier -->
+  <rect x="530" y="60" width="196" height="176" rx="6" fill="#eef3ee" stroke="#4a7a4a" stroke-width="1.4"/>
+  <text x="628" y="78" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#2e4d2e">Verifier (offline)</text>
+  <rect x="540" y="86" width="176" height="18" rx="3" fill="#ffffff" stroke="#bcd0bc"/>
+  <text x="548" y="99" font-size="8.6" fill="#333">structural · chain arithmetic · manifest/head</text>
+  <rect x="540" y="108" width="176" height="18" rx="3" fill="#ffffff" stroke="#bcd0bc"/>
+  <text x="548" y="121" font-size="8.6" fill="#333">key resolve: unknown/revoked/window → FAIL</text>
+  <rect x="540" y="130" width="176" height="18" rx="3" fill="#ffffff" stroke="#bcd0bc"/>
+  <text x="548" y="143" font-size="8.6" fill="#333">Ed25519 over JCS(cert ∖ signature)</text>
+  <rect x="540" y="152" width="176" height="18" rx="3" fill="#ffffff" stroke="#bcd0bc"/>
+  <text x="548" y="165" font-size="8.6" fill="#333">disclosure: recompute salted commitments</text>
+  <rect x="540" y="174" width="176" height="18" rx="3" fill="#ffffff" stroke="#bcd0bc"/>
+  <text x="548" y="187" font-size="8.6" fill="#333">ND0: bit-replay in restricted runtime</text>
+  <text x="628" y="212" font-size="8.8" text-anchor="middle" fill="#2e4d2e">verdicts: verified-replayed | verified-attested | FAILED</text>
+  <text x="628" y="226" font-size="8.8" text-anchor="middle" fill="#2e4d2e">run verdict = weakest step on the audited path</text>
+
+  <!-- flows into verifier -->
+  <line x1="458" y1="104" x2="528" y2="104" stroke="#444" stroke-width="1.2" marker-end="url(#a2)"/>
+  <text x="493" y="97" font-size="8" text-anchor="middle" fill="#555">certs</text>
+  <line x1="458" y1="188" x2="528" y2="150" stroke="#444" stroke-width="1.2" marker-end="url(#a2)"/>
+  <text x="486" y="178" font-size="8" text-anchor="middle" fill="#555">bundle</text>
+  <line x1="628" y1="278" x2="628" y2="238" stroke="#666" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#a2)"/>
+  <rect x="540" y="280" width="176" height="26" rx="5" fill="#fbfaf7" stroke="#999" stroke-dasharray="4,3"/>
+  <text x="628" y="297" font-size="8.4" text-anchor="middle" fill="#555">on demand: disclosure (payload+salt) · method artifacts</text>
+</svg>

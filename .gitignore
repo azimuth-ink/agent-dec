@@ -1,0 +1,4 @@
+.dec-authority/
+*.key
+__pycache__/
+*.pyc

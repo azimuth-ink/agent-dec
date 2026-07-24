@@ -1,0 +1,45 @@
+{
+  "chain": {
+    "position": 1,
+    "prev": "genesis"
+  },
+  "dec_version": "0.1",
+  "environment": {
+    "image_digest": "sha256:7ba451133c403e85ee98073f28fd640bc9aa5000f0d6fce0f0b06ff7ac4cd9c5",
+    "runtime": "det-runtime/1.4"
+  },
+  "evidence": {
+    "detail": {
+      "replay": "bit",
+      "runtime_constraints": "det-runtime-profile-1"
+    },
+    "type": "replay_recipe"
+  },
+  "inputs": {
+    "commitment": "sha256:8eaf812ab70002a1cadc5f6d82e931196a0ee00bcc0ee97d7fb6c1acbf5cf1e8",
+    "scheme": "salted-jcs-sha256"
+  },
+  "issued_at": "2026-07-23T23:21:35Z",
+  "issuer": {
+    "id": "operator.example",
+    "key_id": "k-2026-07"
+  },
+  "method": {
+    "digest": "sha256:68bed154fbd4bebf93643922576cc323ff67940b6291c2c37a0cdaf0ce3b637c",
+    "ref": "methods/cargo-load-margin",
+    "version": "2.3.1"
+  },
+  "outputs": {
+    "commitment": "sha256:865b1e2b334db8f428014d6e6730acebd9157225b9e55fa7632541eeb0da0b45",
+    "scheme": "salted-jcs-sha256"
+  },
+  "signature": {
+    "alg": "Ed25519",
+    "value": "ajnEPlYp0PPWJ01h85nYEXiLLXR+Ujw+vHmyTASFVt86e+MlsSS32ELpE6ryerVEDW7wtocABJ0BgNPyp8GGBQ=="
+  },
+  "subject": {
+    "class": "ND0",
+    "run_id": "r-58584a6dee1e",
+    "step_id": "s1"
+  }
+}

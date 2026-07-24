@@ -1,0 +1,14 @@
+name: verify
+on: [push, pull_request]
+jobs:
+  dec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - run: pip install jsonschema cryptography
+      - run: python3 tools/verify_dec.py
+      - run: python3 tools/authority_demo.py
+      - run: pip install pyyaml
+      - run: python3 tools/check_topology.py

@@ -1,0 +1,41 @@
+{
+  "dec_version": "0.1",
+  "head": "sha256:72eff73feacc0ce444e878857b7df5ce5cdceef13ca42a106d0f9d8c551a948f",
+  "issued_at": "2026-07-23T23:21:35Z",
+  "issuer": {
+    "id": "operator.example",
+    "key_id": "k-2026-07"
+  },
+  "kind": "run",
+  "manifest": {
+    "agent_version": "ops-agent/0.9.0",
+    "steps": [
+      {
+        "cert_digest": "sha256:6b0e06e402f73b7795f41cfef66c244bbea661786c5b20ddeb398e0565850a24",
+        "class": "ND0",
+        "step_id": "s1"
+      },
+      {
+        "cert_digest": "sha256:45fbee8a3af1e9a3fbf56184872fa9d1d3014e1bda4c6e5538d43bbe37590c71",
+        "class": "ND2",
+        "step_id": "s2"
+      },
+      {
+        "cert_digest": "sha256:72eff73feacc0ce444e878857b7df5ce5cdceef13ca42a106d0f9d8c551a948f",
+        "class": "ND0",
+        "step_id": "s3"
+      }
+    ]
+  },
+  "signature": {
+    "alg": "Ed25519",
+    "value": "Z13Z98VgRHQ/TxdDuUGjBqn4Da/2Uy+eDTYbMbrv/BQU8xJiKGXftmH3jx0NrqRZwBSP5qy2aDQQQY4q3ng9Dw=="
+  },
+  "subject": {
+    "run_id": "r-58584a6dee1e"
+  },
+  "time_bounds": {
+    "end": "2026-07-23T23:21:35Z",
+    "start": "2026-07-23T23:21:35Z"
+  }
+}

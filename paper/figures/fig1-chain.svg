@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 340" font-family="Liberation Sans, DejaVu Sans, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#17457a"/>
+    </marker>
+  </defs>
+
+  <!-- genesis -->
+  <circle cx="34" cy="86" r="16" fill="#f2f2ef" stroke="#888"/>
+  <text x="34" y="90" font-size="9.5" text-anchor="middle" fill="#555">genesis</text>
+  <line x1="50" y1="86" x2="76" y2="86" stroke="#444" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- s1 ND0 -->
+  <rect x="78" y="36" width="176" height="100" rx="6" fill="#eef3ee" stroke="#4a7a4a" stroke-width="1.3"/>
+  <text x="166" y="54" font-size="12" font-weight="bold" text-anchor="middle" fill="#2e4d2e">step s1 — ND0</text>
+  <text x="166" y="68" font-size="9.5" text-anchor="middle" fill="#2e4d2e">certified · bit-replayable</text>
+  <text x="88" y="86" font-size="9.5" fill="#333">method cargo-load-margin@2.3.1</text>
+  <text x="88" y="100" font-size="9.5" fill="#333">inputs / outputs: salted sha256</text>
+  <text x="88" y="114" font-size="9.5" fill="#333">sig = Ed25519( JCS(cert ∖ sig) )</text>
+  <text x="88" y="128" font-size="9.5" fill="#333">chain.prev = "genesis"</text>
+
+  <line x1="254" y1="86" x2="300" y2="86" stroke="#444" stroke-width="1.2" marker-end="url(#arr)"/>
+  <text x="277" y="76" font-size="8.5" text-anchor="middle" fill="#555">chain.prev =</text>
+  <text x="277" y="98" font-size="8.5" text-anchor="middle" fill="#555">sha256(JCS(signed s1))</text>
+
+  <!-- s2 ND2 -->
+  <rect x="302" y="36" width="176" height="100" rx="6" fill="#f7efe4" stroke="#96703c" stroke-width="1.3"/>
+  <text x="390" y="54" font-size="12" font-weight="bold" text-anchor="middle" fill="#5f4525">step s2 — ND2</text>
+  <text x="390" y="68" font-size="9.5" text-anchor="middle" fill="#5f4525">attested · never certified</text>
+  <text x="312" y="86" font-size="9.5" fill="#333">prompt load-limit-explainer@1.2.0</text>
+  <text x="312" y="100" font-size="9.5" fill="#333">environment.model: id, version, params</text>
+  <text x="312" y="114" font-size="9.5" fill="#333">evidence: conformance_report</text>
+  <text x="312" y="128" font-size="9.5" fill="#333">(contract · probes M=5 · freshness)</text>
+
+  <line x1="478" y1="86" x2="524" y2="86" stroke="#444" stroke-width="1.2" marker-end="url(#arr)"/>
+  <text x="501" y="76" font-size="8.5" text-anchor="middle" fill="#555">chain.prev =</text>
+  <text x="501" y="98" font-size="8.5" text-anchor="middle" fill="#555">sha256(JCS(signed s2))</text>
+
+  <!-- s3 ND0 -->
+  <rect x="526" y="36" width="176" height="100" rx="6" fill="#eef3ee" stroke="#4a7a4a" stroke-width="1.3"/>
+  <text x="614" y="54" font-size="12" font-weight="bold" text-anchor="middle" fill="#2e4d2e">step s3 — ND0</text>
+  <text x="614" y="68" font-size="9.5" text-anchor="middle" fill="#2e4d2e">certified · bit-replayable</text>
+  <text x="536" y="86" font-size="9.5" fill="#333">method kg-to-lb@1.0.0</text>
+  <text x="536" y="100" font-size="9.5" fill="#333">inputs / outputs: salted sha256</text>
+  <text x="536" y="114" font-size="9.5" fill="#333">sig = Ed25519( JCS(cert ∖ sig) )</text>
+  <text x="536" y="128" font-size="9.5" fill="#333">chain.prev = digest(signed s2)</text>
+
+  <!-- digests down to manifest -->
+  <line x1="166" y1="136" x2="285" y2="216" stroke="#9aa7bb" stroke-width="0.9" stroke-dasharray="3,3" marker-end="url(#arrb)"/>
+  <line x1="390" y1="136" x2="380" y2="214" stroke="#9aa7bb" stroke-width="0.9" stroke-dasharray="3,3" marker-end="url(#arrb)"/>
+  <line x1="614" y1="136" x2="475" y2="216" stroke="#9aa7bb" stroke-width="0.9" stroke-dasharray="3,3" marker-end="url(#arrb)"/>
+  <text x="560" y="182" font-size="8.5" fill="#5a6b85">cert digests → manifest</text>
+
+  <!-- head arrow -->
+  <path d="M 702 86 C 740 86 740 250 620 250" fill="none" stroke="#17457a" stroke-width="1.3" marker-end="url(#arrb)"/>
+  <text x="726" y="170" font-size="9" fill="#17457a">head</text>
+
+  <!-- run certificate -->
+  <rect x="200" y="218" width="420" height="72" rx="6" fill="#eef1f6" stroke="#17457a" stroke-width="1.4"/>
+  <text x="410" y="238" font-size="12" font-weight="bold" text-anchor="middle" fill="#17457a">run certificate — signed</text>
+  <text x="410" y="255" font-size="9.5" text-anchor="middle" fill="#333">manifest: [ (s1, ND0, digest), (s2, ND2, digest), (s3, ND0, digest) ]</text>
+  <text x="410" y="270" font-size="9.5" text-anchor="middle" fill="#333">head = sha256(JCS(signed s3))   ·   time_bounds   ·   issuer, key_id</text>
+  <text x="410" y="284" font-size="8.5" text-anchor="middle" fill="#666">tampering with any step — reorder, drop, substitute — breaks the chain arithmetic</text>
+
+  <!-- legend -->
+  <rect x="78" y="312" width="12" height="12" fill="#eef3ee" stroke="#4a7a4a"/>
+  <text x="96" y="322" font-size="9.5" fill="#333">certified (replay-verifiable)</text>
+  <rect x="248" y="312" width="12" height="12" fill="#f7efe4" stroke="#96703c"/>
+  <text x="266" y="322" font-size="9.5" fill="#333">attested (bounded nondeterminism — provenance + conformance, no replay claim)</text>
+</svg>
