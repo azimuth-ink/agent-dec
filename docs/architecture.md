@@ -5,7 +5,7 @@ Normative definitions live in [`../spec/01-certificate-format.md`](../spec/01-ce
 and [`../spec/02-issuing-authority.md`](../spec/02-issuing-authority.md); this
 document is explanatory. The component topology is also expressed as a
 **governed diagram document** — [`diagrams/dec-components.topology.yaml`](diagrams/dec-components.topology.yaml),
-conforming to the companion FlowBind diagram language (`diagram.spec/v0.1`)
+conforming to the companion Polydiagram diagram language (`diagram.spec/v0.1`)
 and validated in CI — the sequence diagrams below are Mermaid because no
 governed *interaction* view exists yet in that language (an open question
 recorded there).

@@ -1,6 +1,6 @@
 # Governed component topology for agent-dec, expressed in the companion
-# FlowBind diagram language (diagram.spec/v0.1). Schema vendored alongside
-# (diagram.schema.json) from github.com/azimuth-ink/flowbind, Apache-2.0,
+# Polydiagram diagram language (diagram.spec/v0.1). Schema vendored alongside
+# (diagram.schema.json) from github.com/azimuth-ink/polydiagram, Apache-2.0,
 # same author. Validated in CI by tools/check_topology.py.
 apiVersion: diagram.spec/v0.1
 kind: Topology
