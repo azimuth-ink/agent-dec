@@ -1,0 +1,262 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://azimuth.ink/schemas/flow.spec/v0.2/flow.schema.json",
+  "title": "Flow v0.2",
+  "description": "A declared, governed business flow: a named, versioned, owner-attributed path over a typed component graph, carrying criticality, SLOs and telemetry requirements. Steps form a DAG via `next`, with bounded iteration through the `loop` kind. v0.2 adds, per step and all optional: `criticality`, `nd_class`, `method` (digest required for ND0/ND1), and the answerability block (`slo`, `required_telemetry`, `debug_scenarios`) consumed by the companion coverage method. `apiVersion: flow.spec/v0.1` is still accepted (the validator warns R-DEPRECATED and validates such documents against the frozen v0.1 schema, flow.schema.v0.1.json). Criticality is P0..P3; the v0.1 values tier-1..tier-3 are deprecated aliases (tier-1→P0, tier-2→P1, tier-3→P2) accepted through flow.spec/v0.x and removed at v1.0. See spec/01-flow-descriptor.md. Referential and graph checks (R1–R11) are performed by tools/validate_flows.py, not this schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {
+      "enum": ["flow.spec/v0.2", "flow.spec/v0.1"],
+      "description": "flow.spec/v0.2 is current. flow.spec/v0.1 is accepted with a deprecation warning (R-DEPRECATED)."
+    },
+    "kind": { "const": "Flow" },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "version", "owner", "criticality"],
+      "properties": {
+        "id": { "$ref": "#/$defs/kebab" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "version": { "$ref": "#/$defs/semver" },
+        "owner": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["business", "technical"],
+          "properties": {
+            "business": { "$ref": "#/$defs/kebab" },
+            "technical": { "$ref": "#/$defs/kebab" }
+          }
+        },
+        "criticality": { "$ref": "#/$defs/criticality" },
+        "description": { "type": "string", "maxLength": 1000 }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trigger", "steps", "telemetry"],
+      "properties": {
+        "trigger": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["http", "event", "schedule", "user_interaction"] },
+            "description": { "type": "string", "maxLength": 500 }
+          }
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/step" }
+        },
+        "slos": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "availability": { "type": "number", "minimum": 0, "maximum": 100 },
+            "latency_p95_ms": { "type": "integer", "minimum": 1, "description": "Trigger to synchronous frontier." },
+            "async_completion_p99_s": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "telemetry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["required_signals"],
+          "properties": {
+            "required_signals": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "enum": ["trace", "metric", "log"] }
+            },
+            "attribute_namespace": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_.]*$",
+              "default": "flow"
+            },
+            "sampling_floor": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Minimum effective trace sampling rate for coverage evaluation of this flow."
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "kebab": { "type": "string", "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$", "maxLength": 63 },
+    "semver": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+    "stepId": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+
+    "criticality": {
+      "enum": ["P0", "P1", "P2", "P3", "tier-1", "tier-2", "tier-3"],
+      "description": "Consequence tier, P0 highest. tier-1 | tier-2 | tier-3 are DEPRECATED v0.1 aliases (tier-1→P0, tier-2→P1, tier-3→P2): accepted with a validator warning (R11, class R-DEPRECATED) through every flow.spec/v0.x version, removed at v1.0, never emitted by tooling."
+    },
+
+    "ndClass": {
+      "enum": ["ND0", "ND1", "ND2", "ND3"],
+      "description": "Nondeterminism class as defined by the companion certificate work: ND0 fully deterministic … ND3 open generation."
+    },
+
+    "method": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ref", "version"],
+      "properties": {
+        "ref": { "type": "string", "pattern": "^[a-z0-9._/-]+$", "maxLength": 200, "description": "Logical reference to the reviewed, versioned executable artifact the step runs (e.g. methods/limits-check) — never inline material." },
+        "version": { "$ref": "#/$defs/semver" },
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "Content digest of the method artifact; equals method.digest in the step certificate (binding B5). Required when nd_class is ND0 or ND1." }
+      },
+      "description": "Content-addressed reference {ref, version, digest} to the method a step runs. `op` stays the human-readable verb; `method` sits beside it."
+    },
+
+    "bound": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max", "on_exceed"],
+      "properties": {
+        "max": { "type": "integer", "minimum": 1, "description": "Maximum number of iterations." },
+        "on_exceed": { "enum": ["fail", "flag"], "description": "At iteration max + 1: `fail` = the run fails (hard cap); `flag` = the run continues and the exceedance is a divergent conformance finding (soft cap)." }
+      },
+      "description": "Iteration bound of a `loop` step. Required iff kind == loop (R8)."
+    },
+
+    "stepSlo": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "latency_p95_ms": { "type": "number", "exclusiveMinimum": 0 },
+        "latency_p99_ms": { "type": "number", "exclusiveMinimum": 0 },
+        "availability": { "type": "number", "minimum": 0, "maximum": 100 },
+        "error_rate_percent": { "type": "number", "minimum": 0, "maximum": 100 }
+      },
+      "description": "Per-step objective, asserted or derived (companion coverage method §4.3). Known keys above; other budgets (cost, quality, freshness) are permitted as additional properties."
+    },
+
+    "requiredTelemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "traces": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["span_name", "required_attributes"],
+            "properties": {
+              "span_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "required_attributes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.]*$" } },
+              "sampling_strategy": { "type": "string", "minLength": 1, "maxLength": 64 }
+            }
+          }
+        },
+        "metrics": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "type"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z][a-z0-9_.]*$", "maxLength": 200 },
+              "type": { "enum": ["counter", "gauge", "histogram", "summary", "updowncounter"] }
+            }
+          }
+        },
+        "logs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["level"],
+            "properties": {
+              "level": { "type": "string", "pattern": "^(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)$" }
+            }
+          }
+        }
+      },
+      "description": "The spans, attributes, metrics and logs that must exist for the step to be observable. Field names mirror the companion coverage method's descriptor."
+    },
+
+    "debugScenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenario", "required_data", "verification_query"],
+      "properties": {
+        "scenario": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "required_data": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1, "maxLength": 300 } },
+        "verification_query": { "type": "string", "minLength": 1, "description": "Returns data if and only if the step's telemetry suffices to resolve the scenario (R10: non-empty)." },
+        "dialect": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "maxLength": 32, "description": "Query language of verification_query (e.g. otel-sql, promql, traceql). Required when expected_shape is present (R10)." },
+        "expected_shape": { "type": "object", "description": "Result contract an evaluator checks (e.g. {min_rows, required_columns[]}); evaluated by the coverage engine, not this validator." }
+      },
+      "dependentRequired": { "expected_shape": ["dialect"] },
+      "description": "A named diagnostic situation the step must be able to answer."
+    },
+
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "component", "op"],
+      "properties": {
+        "id": { "$ref": "#/$defs/stepId" },
+        "component": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+          "description": "Namespaced component id resolving in the component registry (e.g. payments.quote-engine)."
+        },
+        "op": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "description": "The operation/port this step exercises on the component — a human-readable verb label, not a code reference."
+        },
+        "kind": {
+          "enum": ["sync", "async", "fanout", "choice", "loop"],
+          "default": "sync",
+          "description": "How the step completes. `loop`: the step, or the sub-graph it heads, repeats, bounded by `bound`."
+        },
+        "next": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/stepId" },
+          "description": "Successor step ids. Omitted = the next step in document order (sequential default). Required for fanout/choice (R3) and loop (R8); validator enforces. A loop step's next may name itself or an ancestor (the back-edge) and the exit successor (R9)."
+        },
+        "bound": { "$ref": "#/$defs/bound" },
+        "criticality": {
+          "$ref": "#/$defs/criticality",
+          "description": "Per-step override of metadata.criticality; defaults to the flow's."
+        },
+        "nd_class": { "$ref": "#/$defs/ndClass" },
+        "method": { "$ref": "#/$defs/method" },
+        "slo": { "$ref": "#/$defs/stepSlo" },
+        "required_telemetry": { "$ref": "#/$defs/requiredTelemetry" },
+        "debug_scenarios": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/debugScenario" }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "loop" } }, "required": ["kind"] },
+          "then": { "required": ["bound", "next"] },
+          "else": { "not": { "required": ["bound"] } }
+        },
+        {
+          "if": { "properties": { "nd_class": { "enum": ["ND0", "ND1"] } }, "required": ["nd_class"] },
+          "then": {
+            "required": ["method"],
+            "properties": { "method": { "required": ["digest"] } }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -3,13 +3,28 @@
 
 Exercises spec/02-issuing-authority.md end-to-end in a temp directory:
 
-  1. init authority; build a method registry from the committed example methods
+  1. init authority; build a method registry from the committed example
+     methods; point the authority at the committed flow registry
+     (examples/flow-bound/flows)
   2. issue the three-step cargo run under key 1; verify via trust bundle
-  3. policy gate: ND0 with unregistered method digest is REFUSED;
-     ND2 without environment.model is REFUSED
-  4. rotate; issue a second run under key 2; both runs verify
+  3. policy gate, level rules (v0.1): ND0 with unregistered method digest is
+     REFUSED; ND2 without environment.model is REFUSED
+  4. policy gate, flow binding (v0.2, gate 2b-2e):
+     - a flow-bound quote-issue run is ACCEPTED and verifies with the registry
+       (step 1b FB1-FB4 pass; conformance reading convergent)
+     - flow-not-found: unknown flow version, unknown step, step_id != flow.step
+       are REFUSED with reason flow-not-found
+     - method-digest (B5): s4 with a different digest is REFUSED
+     - class-upgrade: s5 (declared ND2) requested as ND0 is REFUSED
+     - class-downgrade: s4 (declared ND0) requested as ND2 is ACCEPTED and a
+       class_downgrade note lands in the issuance log; the verifier reports
+       the informational note class-downgrade, not a failure
+     - an undeclared step (s3, no nd_class) is issued ND1 without any finding
+     - the trust bundle is dec-trust/0.2 and carries flow_registries[]; the
+       verifier resolves the registry from the bundle alone
+  5. rotate; issue a second run under key 2; both runs verify
      (retired key valid inside its window)
-  5. revoke key 1; run 1 now FAILS verification, run 2 still verifies
+  6. revoke key 1; run 1 now FAILS verification, run 2 still verifies
 
 Exit 0 only if every expectation holds. No state or keys touch the repo tree.
 """
@@ -26,8 +41,18 @@ from dec_authority import (Authority, AuthorityStore, PolicyError,  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 METHODS = ROOT / "examples" / "methods"
+FLOWS = ROOT / "examples" / "flow-bound" / "flows"
 VERIFY = ROOT / "tools" / "verify_dec.py"
 IMAGE = sha(b"example-image")
+DET_ENV = {"image_digest": IMAGE, "runtime": "det-runtime/1.4"}
+REPLAY = {"type": "replay_recipe", "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}}
+GEN_ENV = {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
+           "model": {"id": "example-lm", "version": "2026-06",
+                     "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1024}}}
+ATTEST = {"type": "conformance_report",
+          "detail": {"contract": "quote-document.v1", "suite_digest": sha(b"quote-document-golden-scenarios-v1"),
+                     "probes": {"runs": 5, "agreement": 0.96}, "freshness": "2026-10-01"}}
+FLOW = "quote-issue"
 CHECKS = []
 
 
@@ -36,57 +61,98 @@ def expect(name, ok):
     print(("PASS " if ok else "FAIL ") + name)
 
 
-def verify(run_dir, bundle) -> int:
+def verify(run_dir, bundle, *extra) -> tuple:
     r = subprocess.run([sys.executable, str(VERIFY), "--dir", str(run_dir),
-                        "--trust-bundle", str(bundle)], capture_output=True, text=True)
-    return r.returncode
+                        "--trust-bundle", str(bundle), *map(str, extra)], capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
 
 
-def write_step(dirpath, cert, sid, in_payload, in_salt, out_payload, out_salt):
+def refused(name, reason, fn):
+    try:
+        fn()
+        expect(f"{name}: expected refusal {reason}", False)
+    except PolicyError as e:
+        expect(f"{name}: refused {e.reason} ({e.detail[:70]})", e.reason == reason)
+
+
+def write_step(dirpath, cert, in_payload, in_salt, out_payload, out_salt):
+    sid = cert["subject"]["step_id"]
     (dirpath / f"step-{sid}.dec.json").write_text(json.dumps(cert, indent=2, sort_keys=True))
     d = dirpath / "disclosure"; d.mkdir(exist_ok=True)
     (d / f"{sid}-inputs.json").write_text(json.dumps({"payload": in_payload, "salt": in_salt}))
     (d / f"{sid}-outputs.json").write_text(json.dumps({"payload": out_payload, "salt": out_salt}))
 
 
-def issue_cargo_run(auth: Authority, run_id: str, out_dir: pathlib.Path, m_margin, m_kglb):
+def method(name):
+    base, version = name.rsplit("-", 1)
+    return {"ref": f"methods/{base}", "version": version, "digest": sha((METHODS / f"{name}.json").read_bytes())}
+
+
+def issue(auth, out_dir, run_id, step_id, klass, m, i, o, env, ev, **kw):
+    ic, isalt = salted_commitment(i); oc, osalt = salted_commitment(o)
+    c = auth.issue_step(run_id, step_id, klass, m, ic, oc, env, ev, **kw)
+    write_step(out_dir, c, i, isalt, o, osalt)
+    return c
+
+
+def issue_cargo_run(auth: Authority, run_id: str, out_dir: pathlib.Path):
     out_dir.mkdir(parents=True, exist_ok=True)
-    # s1 — ND0 load margin
     i1 = {"payload_limit": 18600.0, "current_load": 14288.0}
     o1 = {"margin": i1["payload_limit"] - i1["current_load"]}
-    ic, isalt = salted_commitment(i1); oc, osalt = salted_commitment(o1)
-    c1 = auth.issue_step(run_id, "s1", "ND0", m_margin, ic, oc,
-                         {"image_digest": IMAGE, "runtime": "det-runtime/1.4"},
-                         {"type": "replay_recipe",
-                          "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}})
-    write_step(out_dir, c1, "s1", i1, isalt, o1, osalt)
-    # s2 — ND2 constrained explanation
+    issue(auth, out_dir, run_id, "s1", "ND0", method("cargo-load-margin-2.3.1"), i1, o1, DET_ENV, REPLAY)
     i2 = {"margin": o1["margin"], "context": "load-planning"}
     o2 = {"explanation": "This leg can accept up to 4312 kg of additional cargo; "
                          "the limit is the certified maximum payload minus the weight already loaded."}
-    ic, isalt = salted_commitment(i2); oc, osalt = salted_commitment(o2)
-    c2 = auth.issue_step(run_id, "s2", "ND2",
-                         {"ref": "prompts/load-limit-explainer", "version": "1.2.0",
-                          "digest": sha(b"prompt-template-v1.2.0")},
-                         ic, oc,
-                         {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
-                          "model": {"id": "example-lm", "version": "2026-06",
-                                    "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 256}}},
-                         {"type": "conformance_report",
-                          "detail": {"contract": "ops-explainer.v1", "suite_digest": sha(b"golden-scenarios-v1"),
-                                     "probes": {"runs": 5, "agreement": 0.97}, "freshness": "2026-07-10"}})
-    write_step(out_dir, c2, "s2", i2, isalt, o2, osalt)
-    # s3 — ND0 unit conversion
+    issue(auth, out_dir, run_id, "s2", "ND2",
+          {"ref": "prompts/load-limit-explainer", "version": "1.2.0", "digest": sha(b"prompt-template-v1.2.0")},
+          i2, o2, {**GEN_ENV, "model": {**GEN_ENV["model"], "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 256}}},
+          {"type": "conformance_report",
+           "detail": {"contract": "ops-explainer.v1", "suite_digest": sha(b"golden-scenarios-v1"),
+                      "probes": {"runs": 5, "agreement": 0.97}, "freshness": "2026-07-10"}})
     i3 = {"kilograms": o1["margin"]}
     o3 = {"pounds": round(i3["kilograms"] * 2.20462, 1)}
-    ic, isalt = salted_commitment(i3); oc, osalt = salted_commitment(o3)
-    c3 = auth.issue_step(run_id, "s3", "ND0", m_kglb, ic, oc,
-                         {"image_digest": IMAGE, "runtime": "det-runtime/1.4"},
-                         {"type": "replay_recipe",
-                          "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}})
-    write_step(out_dir, c3, "s3", i3, isalt, o3, osalt)
+    issue(auth, out_dir, run_id, "s3", "ND0", method("kg-to-lb-1.0.0"), i3, o3, DET_ENV, REPLAY)
     run = auth.issue_run(run_id, "ops-agent/0.9.0")
     (out_dir / "run.dec.json").write_text(json.dumps(run, indent=2, sort_keys=True))
+
+
+def fl(step, version="2.0.0"):
+    return {"id": FLOW, "version": version, "step": step}
+
+
+def issue_quote_run(auth: Authority, trace_id: str, out_dir: pathlib.Path, s3_class="ND0", s4_class="ND0"):
+    """quote-issue@2.0.0: s1-s6 bound, run_id = trace_id. s3 (undeclared) and
+    s4 (declared ND0) classes are parameters so the demo can show the class
+    rule; an ND1/ND2 issue of a step needs environment.model."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    nd0 = lambda step, name, i, o: issue(auth, out_dir, None, None, "ND0", method(name), i, o, DET_ENV, REPLAY,  # noqa: E731
+                                         flow=fl(step), trace_id=trace_id)
+    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}})
+    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
+    if s3_class == "ND0":
+        nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": 449.97})
+    else:
+        issue(auth, out_dir, None, None, s3_class, method("rate-card-price-1.0.0"),
+              {"quantity": 3, "unit_price": 149.99}, {"price": 449.97}, GEN_ENV,
+              {"type": "selection_record", "detail": {"candidate_set_digest": sha(b"rate-cards-2026-10"),
+                                                      "selection_commitment": sha(b"selection")}},
+              flow=fl("s3"), trace_id=trace_id)
+    if s4_class == "ND0":
+        nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
+    else:
+        issue(auth, out_dir, None, None, s4_class, method("limits-check-3.1.0"),
+              {"limit": 250000, "exposure": 182500}, {"decision": "approve"}, GEN_ENV, ATTEST,
+              flow=fl("s4"), trace_id=trace_id, reason="det-runtime unavailable; evaluated by the agent, attested")
+    issue(auth, out_dir, None, None, "ND2",
+          {"ref": "prompts/quote-document", "version": "1.0.0", "digest": sha(b"prompt-template-quote-document-1.0.0")},
+          {"price": 449.97, "decision": "approve", "template": "quote-document.v1"},
+          {"document_id": "doc-8c21", "summary": "Quote approved within limits; valid 30 days."},
+          GEN_ENV, ATTEST, flow=fl("s5"), trace_id=trace_id)
+    nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
+        {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}})
+    run = auth.issue_run(trace_id, "quote-agent/1.0.0")
+    (out_dir / "run.dec.json").write_text(json.dumps(run, indent=2, sort_keys=True))
+    return run
 
 
 def main():
@@ -94,54 +160,92 @@ def main():
     try:
         store = AuthorityStore(tmp / ".dec-authority")
         k1 = store.init("operator.example")
-
-        margin_file = METHODS / "cargo-load-margin-2.3.1.json"
-        kglb_file = METHODS / "kg-to-lb-1.0.0.json"
-        registry = {sha(margin_file.read_bytes()): {"profile": "det-runtime-profile-1", "ref": "methods/cargo-load-margin"},
-                    sha(kglb_file.read_bytes()): {"profile": "det-runtime-profile-1", "ref": "methods/kg-to-lb"}}
-        m_margin = {"ref": "methods/cargo-load-margin", "version": "2.3.1", "digest": sha(margin_file.read_bytes())}
-        m_kglb = {"ref": "methods/kg-to-lb", "version": "1.0.0", "digest": sha(kglb_file.read_bytes())}
-        auth = Authority(store, registry)
-
-        # 1-2: issue run A under k1, verify via bundle
-        issue_cargo_run(auth, "r-demo-a", tmp / "runA", m_margin, m_kglb)
+        registry = {}
+        for p in sorted(METHODS.glob("*.json")):
+            registry[sha(p.read_bytes())] = {"profile": "det-runtime-profile-1", "ref": "methods/" + p.stem.rsplit("-", 1)[0]}
+        # the flow registry is published in the trust bundle as a repo-root-relative ref (resolved
+        # relative to the bundle's directory by the verifier) — copy it beside the bundle
+        shutil.copytree(FLOWS, tmp / "flows")
+        store.register_flow_registry("flows.operator.example", "flows/")
+        auth = Authority(store, registry, flow_registry=tmp / "flows")
         bundle = tmp / "trust-bundle.json"
-        bundle.write_text(json.dumps(store.trust_bundle(), indent=2))
-        expect("run A verifies via trust bundle (key 1)", verify(tmp / "runA", bundle) == 0)
 
-        # 3: policy gate refusals
-        try:
-            auth.issue_step("r-x", "s1", "ND0",
-                            {"ref": "methods/unreviewed", "version": "0.0.1", "digest": sha(b"unreviewed")},
-                            salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0],
-                            {"image_digest": IMAGE, "runtime": "det-runtime/1.4"},
-                            {"type": "replay_recipe", "detail": {"replay": "bit"}})
-            expect("ND0 refused for unregistered method", False)
-        except PolicyError as e:
-            expect(f"ND0 refused for unregistered method ({e})", True)
-        try:
-            auth.issue_step("r-y", "s1", "ND2",
-                            {"ref": "prompts/p", "version": "1.0.0", "digest": sha(b"p")},
-                            salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0],
-                            {"image_digest": IMAGE, "runtime": "agent-runtime/2.1"},
-                            {"type": "conformance_report", "detail": {}})
-            expect("ND2 refused without environment.model", False)
-        except PolicyError as e:
-            expect(f"ND2 refused without environment.model ({e})", True)
+        def publish():
+            bundle.write_text(json.dumps(store.trust_bundle(), indent=2))
 
-        # 4: rotate, issue run B under k2, both verify
+        # 1-2: issue run A (cargo, unbound) under k1, verify via bundle
+        issue_cargo_run(auth, "r-demo-a", tmp / "runA")
+        publish()
+        expect("run A (cargo, unbound) verifies via trust bundle (key 1)", verify(tmp / "runA", bundle)[0] == 0)
+        tb = json.loads(bundle.read_text())
+        expect("trust bundle is dec-trust/0.2 with flow_registries[]",
+               tb["format"] == "dec-trust/0.2" and tb["flow_registries"][0]["ref"] == "flows/")
+
+        # 3: level-rule refusals (unchanged from v0.1)
+        refused("ND0 for unregistered method", "nd0-unregistered", lambda: auth.issue_step(
+            "r-x", "s1", "ND0", {"ref": "methods/unreviewed", "version": "0.0.1", "digest": sha(b"unreviewed")},
+            salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0], DET_ENV, REPLAY))
+        refused("ND2 without environment.model", "model-missing", lambda: auth.issue_step(
+            "r-y", "s1", "ND2", {"ref": "prompts/p", "version": "1.0.0", "digest": sha(b"p")},
+            salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0],
+            {"image_digest": IMAGE, "runtime": "agent-runtime/2.1"}, {"type": "conformance_report", "detail": {}}))
+
+        # 4: flow binding — accepted issuance, verified with the registry from the bundle alone
+        trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+        run_q = issue_quote_run(auth, trace, tmp / "runQ")
+        expect("flow-bound run: run_id == trace_id, subject.flow and manifest flow_step set",
+               run_q["subject"] == {"run_id": trace, "trace_id": trace, "flow": {"id": FLOW, "version": "2.0.0"}}
+               and [m["flow_step"] for m in run_q["manifest"]["steps"]] == ["s1", "s2", "s3", "s4", "s5", "s6"])
+        rc, out = verify(tmp / "runQ", bundle)
+        expect("flow-bound run verifies; FB4 resolved from the bundle's flow_registries[]; reading convergent",
+               rc == 0 and "registry half FB4 passed" in out and "reading:  convergent" in out)
+
+        # 4: flow-not-found (unknown version / unknown step / step_id disagrees with flow.step)
+        args = (method("limits-check-3.1.0"), salted_commitment({"limit": 1})[0], salted_commitment({"decision": "approve"})[0],
+                DET_ENV, REPLAY)
+        refused("unknown flow version 9.9.9", "flow-not-found",
+                lambda: auth.issue_step(None, None, "ND0", *args, flow=fl("s4", "9.9.9"), trace_id=trace))
+        refused("unknown step s9", "flow-not-found",
+                lambda: auth.issue_step(None, None, "ND0", *args, flow=fl("s9"), trace_id=trace))
+        refused("caller step_id s3 != flow.step s4", "flow-not-found",
+                lambda: auth.issue_step(None, "s3", "ND0", *args, flow=fl("s4"), trace_id=trace))
+        # 4: method-digest (binding B5) — a registered det-runtime method, but not the declared one
+        refused("s4 with a digest other than the declared limits-check 3.1.0", "method-digest",
+                lambda: auth.issue_step(None, None, "ND0", method("rate-card-price-1.0.0"), *args[1:],
+                                        flow=fl("s4"), trace_id=trace))
+        # 4: class-upgrade — s5 is declared ND2; an ND0 claim is more deterministic than declared
+        refused("s5 (declared ND2) requested as ND0", "class-upgrade",
+                lambda: auth.issue_step(None, None, "ND0", method("rate-card-price-1.0.0"),
+                                        salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0], DET_ENV, REPLAY,
+                                        flow=fl("s5"), trace_id=trace))
+        # 4: class-downgrade accepted with a log note; undeclared s3 issued ND1 with no finding
+        trace2 = "0af7651916cd43dd8448eb211c80319c"
+        before = len([e for e in store.log_entries() if e["event"] == "class_downgrade"])
+        issue_quote_run(auth, trace2, tmp / "runD", s3_class="ND1", s4_class="ND2")
+        notes = [e for e in store.log_entries() if e["event"] == "class_downgrade"]
+        expect("s4 (declared ND0) issued ND2: class_downgrade note in the issuance log",
+               len(notes) == before + 1 and notes[-1]["declared"] == "ND0" and notes[-1]["issued"] == "ND2"
+               and notes[-1]["step_id"] == "s4" and notes[-1]["run_id"] == trace2 and "reason" in notes[-1])
+        rc, out = verify(tmp / "runD", bundle)
+        expect("downgraded run verifies; verifier reports NOTE class-downgrade for s4 and nothing for ND1 s3",
+               rc == 0 and "class-downgrade" in out and "step-s4.dec.json: declared ND0, issued ND2" in out
+               and "verified-attested  s3  class=ND1" in out and "FAILED" not in out)
+
+        # 5: rotate, issue run B under k2, both verify
         k2 = store.rotate()
-        auth2 = Authority(store, registry)
-        issue_cargo_run(auth2, "r-demo-b", tmp / "runB", m_margin, m_kglb)
-        bundle.write_text(json.dumps(store.trust_bundle(), indent=2))
-        expect(f"run B verifies under rotated key ({k2})", verify(tmp / "runB", bundle) == 0)
-        expect(f"run A still verifies (retired key {k1} inside window)", verify(tmp / "runA", bundle) == 0)
+        auth2 = Authority(store, registry, flow_registry=tmp / "flows")
+        issue_cargo_run(auth2, "r-demo-b", tmp / "runB")
+        publish()
+        expect(f"run B verifies under rotated key ({k2})", verify(tmp / "runB", bundle)[0] == 0)
+        expect(f"run A still verifies (retired key {k1} inside window)", verify(tmp / "runA", bundle)[0] == 0)
 
-        # 5: revoke k1 — run A must fail, run B unaffected
+        # 6: revoke k1 — runs A and Q must fail, run B unaffected
         store.revoke(k1)
-        bundle.write_text(json.dumps(store.trust_bundle(), indent=2))
-        expect(f"run A FAILS after revoking {k1}", verify(tmp / "runA", bundle) == 1)
-        expect("run B unaffected by revocation", verify(tmp / "runB", bundle) == 0)
+        publish()
+        expect(f"run A FAILS after revoking {k1}", verify(tmp / "runA", bundle)[0] == 1)
+        expect(f"flow-bound run Q FAILS after revoking {k1} (signature check never upgraded by the flow check)",
+               verify(tmp / "runQ", bundle)[0] == 1)
+        expect("run B unaffected by revocation", verify(tmp / "runB", bundle)[0] == 0)
 
         ok = all(v for _, v in CHECKS)
         print(("\nAUTHORITY DEMO: all checks passed" if ok else "\nAUTHORITY DEMO: FAILURES"))

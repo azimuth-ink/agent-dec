@@ -1,0 +1,86 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-dec"
+version = "0.2.0"
+description = "Deterministic Execution Certificates (DEC) for hybrid LLM-agent workflows: open specification v0.2 (JSON Schema, certificate format, issuing authority), reference offline verifier with flow-binding checks and the conformance reading, reference issuing authority with the flow-aware policy gate, and the signed example generator."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Jeff Gray", email = "jeff@azimuth.ink" },
+]
+keywords = [
+  "llm-agents",
+  "auditability",
+  "attestation",
+  "provenance",
+  "ai-governance",
+  "verifiable-computation",
+  "hash-chain",
+  "ed25519",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security :: Cryptography",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "jsonschema>=4.21",
+  "cryptography>=42",
+  "pyyaml>=6.0",
+  "rfc8785>=0.1.4",
+]
+
+[project.urls]
+Homepage = "https://azimuth.ink"
+Repository = "https://github.com/azimuth-ink/agent-dec"
+Archive = "https://doi.org/10.5281/zenodo.21524087"
+
+[project.scripts]
+dec-verify = "agent_dec.verify_dec:main"
+dec-authority = "agent_dec.dec_authority:main"
+dec-make-example = "agent_dec.make_example:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+# Single source of truth (the same pattern as azimuth-ink/polydiagram): the
+# canonical code stays in tools/ and the normative schema stays in
+# spec/schemas/ (where the spec documents reference it). The wheel is
+# assembled by mapping those same files into the package at build time —
+# nothing is duplicated in the repo.
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_dec"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"tools/verify_dec.py" = "agent_dec/verify_dec.py"
+"tools/dec_authority.py" = "agent_dec/dec_authority.py"
+"tools/make_example.py" = "agent_dec/make_example.py"
+"tools/authority_demo.py" = "agent_dec/authority_demo.py"
+"spec/schemas/dec.schema.json" = "agent_dec/schemas/dec.schema.json"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "src/agent_dec",
+  "tools",
+  "spec",
+  "examples",
+  "docs",
+  "tests",
+  "README.md",
+  "CHANGELOG.md",
+  "MIGRATION.md",
+  "LICENSE",
+  "CITATION.cff",
+  "requirements-dev.txt",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

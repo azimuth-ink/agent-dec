@@ -1,0 +1,149 @@
+"""Shared fixtures: repo paths, in-process access to the tools, an ephemeral
+authority that mints runs into a temp directory, and a helper that runs the
+verifier in-process (capturing its output) exactly as the CLI would."""
+import base64
+import json
+import pathlib
+import shutil
+import sys
+
+import pytest
+import yaml
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+TOOLS = REPO / "tools"
+EXAMPLES = REPO / "examples"
+FLOW_BOUND = EXAMPLES / "flow-bound"
+FLOWS = FLOW_BOUND / "flows"
+NEGATIVE = FLOW_BOUND / "negative"
+METHODS = EXAMPLES / "methods"
+FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures"
+LEGACY = FIXTURES / "legacy-v0.1"
+CANON = FIXTURES / "quote-issue.canon.yaml"
+
+sys.path.insert(0, str(TOOLS))
+import verify_dec as vd          # noqa: E402
+import dec_authority as da       # noqa: E402
+
+IMAGE = da.sha(b"example-image")
+DET_ENV = {"image_digest": IMAGE, "runtime": "det-runtime/1.4"}
+REPLAY = {"type": "replay_recipe", "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}}
+GEN_ENV = {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
+           "model": {"id": "example-lm", "version": "2026-06",
+                     "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1024}}}
+ATTEST = {"type": "conformance_report",
+          "detail": {"contract": "quote-document.v1", "suite_digest": da.sha(b"suite"),
+                     "probes": {"runs": 5, "agreement": 0.96}, "freshness": "2026-10-01"}}
+TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
+def method(name):
+    base, version = name.rsplit("-", 1)
+    return {"ref": f"methods/{base}", "version": version, "digest": da.sha((METHODS / f"{name}.json").read_bytes())}
+
+
+def method_registry():
+    return {da.sha(p.read_bytes()): {"profile": "det-runtime-profile-1", "ref": "methods/" + p.stem.rsplit("-", 1)[0]}
+            for p in METHODS.glob("*.json")}
+
+
+def dump(path, obj):
+    path.write_text(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def run_verifier(capsys, *args):
+    """Run verify_dec.main in-process; returns (rc, output)."""
+    rc = vd.main([str(a) for a in args])
+    out = capsys.readouterr().out
+    return rc, out
+
+
+def fl(step, version="2.0.0", flow_id="quote-issue"):
+    return {"id": flow_id, "version": version, "step": step}
+
+
+class Minter:
+    """An ephemeral authority writing runs into tmp/<name>/ with disclosure
+    files; also exposes a gate-bypassing signer for tampered chains."""
+
+    def __init__(self, tmp: pathlib.Path, flows=FLOWS):
+        self.tmp = tmp
+        self.store = da.AuthorityStore(tmp / ".dec-authority")
+        self.key_id = self.store.init("operator.example")
+        self.provider = self.store.provider()
+        (tmp / "issuer-pubkey.pem").write_text(self.provider.public_pem())
+        self.pubkey = tmp / "issuer-pubkey.pem"
+        self.auth = da.Authority(self.store, method_registry(), flow_registry=flows)
+
+    def run_dir(self, name):
+        d = self.tmp / name
+        (d / "disclosure").mkdir(parents=True, exist_ok=True)
+        return d
+
+    def step(self, d, run_id, step_id, klass, m, inputs, outputs, env=DET_ENV, ev=REPLAY, **kw):
+        ic, isalt = da.salted_commitment(inputs)
+        oc, osalt = da.salted_commitment(outputs)
+        c = self.auth.issue_step(run_id, step_id, klass, m, ic, oc, env, ev, **kw)
+        sid = c["subject"]["step_id"]
+        dump(d / "disclosure" / f"{sid}-inputs.json", {"payload": inputs, "salt": isalt})
+        dump(d / "disclosure" / f"{sid}-outputs.json", {"payload": outputs, "salt": osalt})
+        dump(d / f"step-{sid}.dec.json", c)
+        return c
+
+    def close(self, d, run_id, agent="quote-agent/1.0.0"):
+        r = self.auth.issue_run(run_id, agent)
+        dump(d / "run.dec.json", r)
+        return r
+
+    def resign(self, cert):
+        unsigned = {k: v for k, v in cert.items() if k != "signature"}
+        cert["signature"] = {"alg": "Ed25519", "value": base64.b64encode(self.provider.sign(da.jcs(unsigned))).decode()}
+        return cert
+
+    def quote_run(self, name, trace=TRACE, steps=("s1", "s2", "s3", "s4", "s5", "s6"), unbound=()):
+        """A quote-issue@2.0.0 run over the given declared steps (in that
+        order), all ND0 except s5 (ND2); ids in `unbound` are issued without
+        subject.flow. Returns (dir, [certs], run)."""
+        d = self.run_dir(name)
+        certs = []
+        for sid in steps:
+            kw = {"trace_id": trace}
+            if sid not in unbound:
+                kw["flow"] = fl(sid)
+            if sid == "s5":
+                certs.append(self.step(d, trace, "s5", "ND2",
+                                       {"ref": "prompts/quote-document", "version": "1.0.0", "digest": da.sha(b"qd")},
+                                       {"template": "quote-document.v1"}, {"document_id": "doc-1"}, GEN_ENV, ATTEST, **kw))
+            else:
+                name, inputs, outputs = ND0_STEPS.get(sid, ND0_STEPS["s3"])   # an undeclared step: any registered method
+                certs.append(self.step(d, trace, sid, "ND0", method(name), inputs, outputs, **kw))
+        run = self.close(d, trace)
+        return d, certs, run
+
+
+# replayable payloads per step of the flow-bound example (method, inputs, outputs)
+ND0_STEPS = {
+    "s1": ("request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}}),
+    "s2": ("session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True}),
+    "s3": ("rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": 449.97}),
+    "s4": ("limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"}),
+    "s6": ("notification-envelope-1.0.0", {"customer_ref": "c-1", "document_id": "doc-1"},
+           {"envelope": {"to": "c-1", "document_id": "doc-1", "channel": "email"}}),
+}
+
+
+@pytest.fixture
+def minter(tmp_path):
+    return Minter(tmp_path)
+
+
+@pytest.fixture
+def canon_flow():
+    return yaml.safe_load(CANON.read_text())
+
+
+@pytest.fixture
+def example_copy(tmp_path):
+    """A disposable copy of examples/ so tests can tamper with files."""
+    shutil.copytree(EXAMPLES, tmp_path / "examples")
+    return tmp_path / "examples"

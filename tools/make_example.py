@@ -1,194 +1,298 @@
 #!/usr/bin/env python3
-"""Generate the worked signed example: a three-step agent run.
+"""Generate the worked signed examples (spec v0.2) with ONE fresh ephemeral
+key, then discard the key. The committed examples are verifiable, not
+re-signable — which is the point. Never edit a generated .dec.json by hand;
+re-run this generator instead.
 
-  s1  ND0  cargo load-margin calculation           -> replayable certificate
-  s2  ND2  load-limit explanation (constrained gen)-> conformance attestation
-  s3  ND0  kg-to-lb unit conversion                -> replayable certificate
+Run 1 — examples/ — the canonical signed example (no flow binding):
+  s1  ND0  cargo load-margin calculation            -> replayable certificate
+  s2  ND2  load-limit explanation (constrained gen) -> conformance attestation
+  s3  ND0  kg-to-lb unit conversion                 -> replayable certificate
 
-Writes: step certificates, run certificate, issuer public key, method
-artifacts, and disclosure files (payload + salt) enabling commitment checks
-and ND0 replay by tools/verify_dec.py. The private key is ephemeral and
-discarded — the committed example is verifiable, not re-signable, which is
-the point.
+Run 2 — examples/flow-bound/ — the shared running example quote-issue@2.0.0,
+bound to the declared flow (examples/flow-bound/flows/quote-issue.flow.yaml,
+byte-identical to the canonical descriptor) and to a trace id; run_id is the
+trace id (binding B3). Every step certificate carries subject.flow; the run
+certificate's manifest lists s1-s6 with flow_step.
+  s1  ND0  request normalization            RUNTIME-ASSIGNED (undeclared in the flow)
+  s2  ND0  session-policy evaluation         RUNTIME-ASSIGNED (undeclared in the flow)
+  s3  ND0  rate-card pricing                 RUNTIME-ASSIGNED (undeclared in the flow)
+  s4  ND0  methods/limits-check 3.1.0        DECLARED ND0 — digest checked at issuance (B5)
+  s5  ND2  prompts/quote-document 1.0.0      DECLARED ND2 — attestation (conformance report)
+  s6  ND0  notification-envelope composition RUNTIME-ASSIGNED (undeclared in the flow)
+The flow declares a nondeterminism class only for s4 and s5; the classes of
+s1, s2, s3 and s6 are what this generator's runtime asserted and the issuing
+policy accepted, and are the only class of record for those steps (paper
+§4.4). Another runtime could issue them differently without any
+declaration-side finding.
 
-Note on canonicalization: digests and signatures use a JCS-compatible subset
-(UTF-8, sorted keys, minimal separators). Production implementations MUST
-use full RFC 8785; the subset is exact for this example's value types.
+Negative example — examples/flow-bound/negative/ — a copy of run 2 in which
+the s4 certificate carries subject.flow.step = "s3" (subject.step_id stays
+"s4"), re-signed with the same key, with the chain after it re-closed (s5, s6
+and the run certificate re-signed over the new digests; s1-s3 are byte-
+identical copies). The issuing authority's gate 2b would refuse this
+certificate, so it is signed around the gate on purpose: the verifier must
+fail it with `flow-binding-mismatch` (reason step-id) and nothing else.
+
+Both runs are issued through the reference authority (tools/dec_authority.py),
+so the flow-bound run passed the issuance policy gate 2b-2e: s4's method
+digest was checked against the declaration (binding B5) at issuance.
+
+Also written: the method artifacts (examples/methods/*.json, RFC 8785
+canonical bytes, no trailing newline — limits-check-3.1.0.json is asserted
+byte-for-byte against the digest the canonical descriptor carries), the
+disclosure files (payload + salt) enabling commitment checks and ND0 replay by
+tools/verify_dec.py, and the issuer public key (examples/issuer-pubkey.pem,
+shared by both runs).
+
+Canonicalization is RFC 8785 via the `rfc8785` library (the v0.1 generator's
+JCS-compatible subset is retired; see CHANGELOG).
 """
+import argparse
 import base64
-import hashlib
 import json
 import pathlib
 import secrets
-from datetime import datetime, timezone
+import shutil
+import sys
+import tempfile
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives import serialization
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from dec_authority import (Authority, AuthorityStore, cert_digest, jcs, sha,  # noqa: E402
+                           salted_commitment)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-EX = ROOT / "examples"
-METHODS = EX / "methods"
-DISCLOSE = EX / "disclosure"
+IMAGE = sha(b"example-image")
+LIMITS_CHECK_SHA256 = "fad9362bcab1866e2e08bfb0f98c5a199b01b231ad13b855dcee86444e43d6b6"
+REPLAY = {"type": "replay_recipe", "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}}
+DET_ENV = {"image_digest": IMAGE, "runtime": "det-runtime/1.4"}
+
+# ---- reviewed, content-addressed method artifacts (calc.v0) ----
+METHODS = {
+    "cargo-load-margin-2.3.1": {
+        "method_kind": "calc.v0", "procedure": "margin = payload_limit - current_load",
+        "params": ["payload_limit", "current_load"], "output": "margin"},
+    "kg-to-lb-1.0.0": {
+        "method_kind": "calc.v0", "procedure": "pounds = round(kilograms * 2.20462, 1)",
+        "params": ["kilograms"], "output": "pounds"},
+    # the artifact behind the canonical descriptor's s4 digest (canon §3.1)
+    "limits-check-3.1.0": {
+        "method_kind": "calc.v0", "output": "decision", "params": ["limit", "exposure"],
+        "procedure": "decision = 'approve' if exposure <= limit else 'refer'"},
+    # runtime-assigned ND0 transforms of the quote-issue illustration (paper §4.4)
+    "request-normalize-1.0.0": {
+        "method_kind": "calc.v0", "output": "request", "params": ["sku", "quantity"],
+        "procedure": "request = {'sku': sku.strip().upper(), 'quantity': int(quantity)}"},
+    "session-policy-1.0.0": {
+        "method_kind": "calc.v0", "output": "authorized", "params": ["session_valid", "role"],
+        "procedure": "authorized = session_valid and role in ('customer', 'agent')"},
+    "rate-card-price-1.0.0": {
+        "method_kind": "calc.v0", "output": "price", "params": ["quantity", "unit_price"],
+        "procedure": "price = round(quantity * unit_price, 2)"},
+    "notification-envelope-1.0.0": {
+        "method_kind": "calc.v0", "output": "envelope", "params": ["customer_ref", "document_id"],
+        "procedure": "envelope = {'to': customer_ref, 'document_id': document_id, 'channel': 'email'}"},
+}
 
 
-def jcs(obj) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+def write_methods(methods_dir: pathlib.Path) -> dict:
+    """Write every method artifact as RFC 8785 bytes; return the method
+    registry {digest: {profile, ref}} the authority's ND0 gate consults."""
+    methods_dir.mkdir(parents=True, exist_ok=True)
+    registry = {}
+    for name, doc in METHODS.items():
+        data = jcs(doc)
+        (methods_dir / f"{name}.json").write_bytes(data)
+        ref = "methods/" + name.rsplit("-", 1)[0]
+        registry[sha(data)] = {"profile": "det-runtime-profile-1", "ref": ref}
+    got = sha((methods_dir / "limits-check-3.1.0.json").read_bytes())
+    if got != "sha256:" + LIMITS_CHECK_SHA256:
+        raise SystemExit(f"limits-check-3.1.0.json digest {got} != canonical {LIMITS_CHECK_SHA256}")
+    return registry
 
 
-def sha(data: bytes) -> str:
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+def method_ref(methods_dir: pathlib.Path, name: str) -> dict:
+    base, version = name.rsplit("-", 1)
+    return {"ref": f"methods/{base}", "version": version, "digest": sha((methods_dir / f"{name}.json").read_bytes())}
 
 
-def salted_commitment(payload) -> tuple[str, str]:
-    salt = secrets.token_hex(16)
-    return sha(salt.encode() + jcs(payload)), salt
+def dump(path: pathlib.Path, obj):
+    path.write_text(json.dumps(obj, indent=2, sort_keys=True))
 
 
-def now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+class RunWriter:
+    """Issues steps through the authority and writes certificate + disclosure
+    files for one run directory."""
+
+    def __init__(self, auth: Authority, out: pathlib.Path):
+        self.auth, self.out = auth, out
+        self.disclose = out / "disclosure"
+        self.disclose.mkdir(parents=True, exist_ok=True)
+        self.certs = []
+
+    def step(self, run_id, step_id, klass, method, in_payload, out_payload, environment, evidence,
+             flow=None, trace_id=None):
+        in_c, in_salt = salted_commitment(in_payload)
+        out_c, out_salt = salted_commitment(out_payload)
+        cert = self.auth.issue_step(run_id, step_id, klass, method, in_c, out_c, environment, evidence,
+                                    flow=flow, trace_id=trace_id)
+        sid = cert["subject"]["step_id"]
+        dump(self.disclose / f"{sid}-inputs.json", {"payload": in_payload, "salt": in_salt})
+        dump(self.disclose / f"{sid}-outputs.json", {"payload": out_payload, "salt": out_salt})
+        dump(self.out / f"step-{sid}.dec.json", cert)
+        self.certs.append(cert)
+        return cert
+
+    def close(self, run_id, agent_version):
+        run = self.auth.issue_run(run_id, agent_version)
+        dump(self.out / "run.dec.json", run)
+        return run
 
 
-def sign(cert: dict, key: Ed25519PrivateKey) -> dict:
+def cargo_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> str:
+    """Run 1: the v0.1-era three-step example, unchanged in semantics."""
+    w = RunWriter(auth, out)
+    run_id = "r-" + secrets.token_hex(6)
+    payload_limit, current_load = 18600.0, 14288.0
+    margin = payload_limit - current_load
+    w.step(run_id, "s1", "ND0", method_ref(methods_dir, "cargo-load-margin-2.3.1"),
+           {"payload_limit": payload_limit, "current_load": current_load}, {"margin": margin},
+           DET_ENV, REPLAY)
+    w.step(run_id, "s2", "ND2",
+           {"ref": "prompts/load-limit-explainer", "version": "1.2.0", "digest": sha(b"prompt-template-v1.2.0")},
+           {"margin": margin, "context": "cargo-loading"},
+           {"explanation": "This leg can accept up to 4312 kg of additional cargo; the limit is the certified "
+                           "maximum payload minus the weight already loaded."},
+           {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
+            "model": {"id": "example-lm", "version": "2026-06",
+                      "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 256}}},
+           {"type": "conformance_report",
+            "detail": {"contract": "ops-explainer.v1", "suite_digest": sha(b"golden-scenarios-v1"),
+                       "probes": {"runs": 5, "agreement": 0.97}, "freshness": "2026-07-10"}})
+    w.step(run_id, "s3", "ND0", method_ref(methods_dir, "kg-to-lb-1.0.0"),
+           {"kilograms": margin}, {"pounds": round(margin * 2.20462, 1)}, DET_ENV, REPLAY)
+    w.close(run_id, "ops-agent/0.9.0")
+    return run_id
+
+
+def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
+    """Run 2: quote-issue@2.0.0, every step bound; run_id == trace_id."""
+    w = RunWriter(auth, out)
+    trace_id = secrets.token_hex(16)
+    def fl(step):
+        return {"id": "quote-issue", "version": "2.0.0", "step": step}
+
+    def nd0(step, name, inputs, outputs):
+        # run_id None -> run_id = trace_id (gate 2e); step_id None -> set from flow.step (gate 2b)
+        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
+               flow=fl(step), trace_id=trace_id)
+
+    # s1 — runtime-assigned ND0: request normalization (undeclared in the flow)
+    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"},
+        {"request": {"sku": "QT-1000", "quantity": 3}})
+    # s2 — runtime-assigned ND0: session-policy evaluation (undeclared)
+    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
+    # s3 — runtime-assigned ND0: rate-card pricing (undeclared)
+    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
+    # s4 — DECLARED ND0, methods/limits-check 3.1.0: digest checked against the flow at issuance (B5)
+    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
+    # s5 — DECLARED ND2: document generation, attested (conformance report), never certified
+    w.step(None, None, "ND2",
+           {"ref": "prompts/quote-document", "version": "1.0.0", "digest": sha(b"prompt-template-quote-document-1.0.0")},
+           {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
+            "template": "quote-document.v1"},
+           {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."},
+           {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
+            "model": {"id": "example-lm", "version": "2026-06",
+                      "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1024}}},
+           {"type": "conformance_report",
+            "detail": {"contract": "quote-document.v1", "suite_digest": sha(b"quote-document-golden-scenarios-v1"),
+                       "probes": {"runs": 5, "agreement": 0.96}, "freshness": "2026-10-01"}},
+           flow=fl("s5"), trace_id=trace_id)
+    # s6 — runtime-assigned ND0: notification-envelope composition (undeclared); the send itself is outside
+    #      the committed input->output boundary and the certificate claims nothing about it
+    nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
+        {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}})
+    run = w.close(trace_id, "quote-agent/1.0.0")
+    return trace_id, w.certs, run
+
+
+def resign(cert: dict, provider) -> dict:
+    """Sign a certificate AROUND the policy gate (negative example only)."""
     unsigned = {k: v for k, v in cert.items() if k != "signature"}
-    sig = key.sign(jcs(unsigned))
-    cert["signature"] = {"alg": "Ed25519", "value": base64.b64encode(sig).decode()}
+    cert["signature"] = {"alg": "Ed25519", "value": base64.b64encode(provider.sign(jcs(unsigned))).decode()}
     return cert
 
 
-def cert_digest(signed_cert: dict) -> str:
-    return sha(jcs(signed_cert))
+def negative_run(src: pathlib.Path, out: pathlib.Path, certs: list, run: dict, provider):
+    """examples/flow-bound/negative/: the s4 certificate with subject.flow.step
+    = "s3", re-signed; chain re-closed after it; s1-s3 copied byte-identical.
+    Disclosure files are not copied: verify with
+    --disclosure examples/flow-bound/disclosure to exercise replay as well."""
+    out.mkdir(parents=True, exist_ok=True)
+    for sid in ("s1", "s2", "s3"):
+        shutil.copyfile(src / f"step-{sid}.dec.json", out / f"step-{sid}.dec.json")
+    by_id = {c["subject"]["step_id"]: json.loads(json.dumps(c)) for c in certs}
+    bad = by_id["s4"]
+    bad["subject"]["flow"]["step"] = "s3"          # the lie: bound to s3 while step_id stays s4
+    resign(bad, provider)
+    dump(out / "step-s4.flow-step-s3.dec.json", bad)
+    prev = cert_digest(bad)
+    rechained = {"s4": bad}
+    for sid in ("s5", "s6"):
+        c = by_id[sid]
+        c["chain"]["prev"] = prev
+        resign(c, provider)
+        dump(out / f"step-{sid}.dec.json", c)
+        rechained[sid] = c
+        prev = cert_digest(c)
+    neg_run = json.loads(json.dumps(run))
+    for entry in neg_run["manifest"]["steps"]:
+        c = rechained.get(entry["step_id"])
+        if c is not None:
+            entry["cert_digest"] = cert_digest(c)
+            entry["flow_step"] = c["subject"]["flow"]["step"]   # the authority copies it from the certificate
+    neg_run["head"] = prev
+    resign(neg_run, provider)
+    dump(out / "run.dec.json", neg_run)
 
 
-def main():
-    for d in (EX, METHODS, DISCLOSE):
-        d.mkdir(parents=True, exist_ok=True)
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Generate the signed example runs with one fresh ephemeral key.")
+    ap.add_argument("--out", default=str(ROOT / "examples"), help="examples directory (default: examples/)")
+    args = ap.parse_args(argv)
+    out = pathlib.Path(args.out)
+    methods_dir = out / "methods"
+    flows_dir = out / "flow-bound" / "flows"
+    if not (flows_dir / "quote-issue.flow.yaml").exists():
+        raise SystemExit(f"flow registry missing: {flows_dir / 'quote-issue.flow.yaml'} (the canonical descriptor is an input)")
 
-    key = Ed25519PrivateKey.generate()
-    (EX / "issuer-pubkey.pem").write_bytes(
-        key.public_key().public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-        )
-    )
-    issuer = {"id": "operator.example", "key_id": "k-2026-07"}
-    run_id = "r-" + secrets.token_hex(6)
-    image = sha(b"example-image")
+    registry = write_methods(methods_dir)
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="dec-make-example-"))
+    try:
+        store = AuthorityStore(tmp / ".dec-authority")
+        kid = store.init("operator.example")
+        provider = store.provider()
+        (out / "issuer-pubkey.pem").write_text(provider.public_pem())
 
-    # ---- methods (content-addressed, reviewed artifacts) ----
-    m_margin = {
-        "method_kind": "calc.v0",
-        "procedure": "margin = payload_limit - current_load",
-        "params": ["payload_limit", "current_load"],
-        "output": "margin",
-    }
-    p_margin = METHODS / "cargo-load-margin-2.3.1.json"
-    p_margin.write_bytes(jcs(m_margin))
+        auth = Authority(store, registry, flow_registry=flows_dir)
+        run_id = cargo_run(auth, out, methods_dir)
+        trace_id, certs, run = flow_bound_run(auth, out / "flow-bound", methods_dir)
+        negative_run(out / "flow-bound", out / "flow-bound" / "negative", certs, run, provider)
+        downgrades = [e for e in store.log_entries() if e["event"] == "class_downgrade"]
+        refusals = [e for e in store.log_entries() if e["event"] == "refused"]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)   # the ephemeral key dies here
 
-    m_convert = {
-        "method_kind": "calc.v0",
-        "procedure": "pounds = round(kilograms * 2.20462, 1)",
-        "params": ["kilograms"],
-        "output": "pounds",
-    }
-    p_convert = METHODS / "kg-to-lb-1.0.0.json"
-    p_convert.write_bytes(jcs(m_convert))
-
-    certs, prev = [], "genesis"
-
-    def make_step(step_id, klass, method, in_payload, out_payload, environment, evidence, pos):
-        nonlocal prev
-        in_c, in_salt = salted_commitment(in_payload)
-        out_c, out_salt = salted_commitment(out_payload)
-        (DISCLOSE / f"{step_id}-inputs.json").write_text(
-            json.dumps({"payload": in_payload, "salt": in_salt}, indent=2)
-        )
-        (DISCLOSE / f"{step_id}-outputs.json").write_text(
-            json.dumps({"payload": out_payload, "salt": out_salt}, indent=2)
-        )
-        cert = {
-            "dec_version": "0.1",
-            "subject": {"run_id": run_id, "step_id": step_id, "class": klass},
-            "method": method,
-            "inputs": {"commitment": in_c, "scheme": "salted-jcs-sha256"},
-            "outputs": {"commitment": out_c, "scheme": "salted-jcs-sha256"},
-            "environment": environment,
-            "evidence": evidence,
-            "chain": {"position": pos, "prev": prev},
-            "issuer": issuer,
-            "issued_at": now(),
-        }
-        sign(cert, key)
-        prev = cert_digest(cert)
-        certs.append(cert)
-        (EX / f"step-{step_id}.dec.json").write_text(json.dumps(cert, indent=2, sort_keys=True))
-        return cert
-
-    # s1 — ND0 cargo load-margin calculation (replayable)
-    payload_limit, current_load = 18600.0, 14288.0
-    margin = payload_limit - current_load
-    make_step(
-        "s1", "ND0",
-        {"ref": "methods/cargo-load-margin", "version": "2.3.1", "digest": sha(p_margin.read_bytes())},
-        {"payload_limit": payload_limit, "current_load": current_load},
-        {"margin": margin},
-        {"image_digest": image, "runtime": "det-runtime/1.4"},
-        {"type": "replay_recipe", "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}},
-        1,
-    )
-
-    # s2 — ND2 constrained generation (attested, not certified)
-    make_step(
-        "s2", "ND2",
-        {"ref": "prompts/load-limit-explainer", "version": "1.2.0", "digest": sha(b"prompt-template-v1.2.0")},
-        {"margin": margin, "context": "cargo-loading"},
-        {"explanation": "This leg can accept up to 4312 kg of additional cargo; the limit is the certified maximum payload minus the weight already loaded."},
-        {
-            "image_digest": image, "runtime": "agent-runtime/2.1",
-            "model": {"id": "example-lm", "version": "2026-06", "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 256}},
-        },
-        {
-            "type": "conformance_report",
-            "detail": {
-                "contract": "ops-explainer.v1",
-                "suite_digest": sha(b"golden-scenarios-v1"),
-                "probes": {"runs": 5, "agreement": 0.97},
-                "freshness": "2026-07-10",
-            },
-        },
-        2,
-    )
-
-    # s3 — ND0 unit conversion (replayable)
-    pounds = round(margin * 2.20462, 1)
-    make_step(
-        "s3", "ND0",
-        {"ref": "methods/kg-to-lb", "version": "1.0.0", "digest": sha(p_convert.read_bytes())},
-        {"kilograms": margin},
-        {"pounds": pounds},
-        {"image_digest": image, "runtime": "det-runtime/1.4"},
-        {"type": "replay_recipe", "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}},
-        3,
-    )
-
-    run_cert = {
-        "dec_version": "0.1",
-        "kind": "run",
-        "subject": {"run_id": run_id},
-        "manifest": {
-            "agent_version": "ops-agent/0.9.0",
-            "steps": [
-                {"step_id": c["subject"]["step_id"], "class": c["subject"]["class"], "cert_digest": cert_digest(c)}
-                for c in certs
-            ],
-        },
-        "head": cert_digest(certs[-1]),
-        "time_bounds": {"start": certs[0]["issued_at"], "end": certs[-1]["issued_at"]},
-        "issuer": issuer,
-        "issued_at": now(),
-    }
-    sign(run_cert, key)
-    (EX / "run.dec.json").write_text(json.dumps(run_cert, indent=2, sort_keys=True))
-    print(f"generated signed example run {run_id}: 3 step certificates + run certificate")
+    print(f"key {kid} (ephemeral, discarded); public key -> {out / 'issuer-pubkey.pem'}")
+    print(f"run 1: {out}: cargo-load-margin run {run_id}: 3 step certificates + run certificate (no flow binding)")
+    print(f"run 2: {out / 'flow-bound'}: quote-issue@2.0.0 run {trace_id} (run_id == trace_id): "
+          f"6 step certificates + run certificate, all bound")
+    print(f"negative: {out / 'flow-bound' / 'negative'}: s4 bound to flow.step s3, chain re-closed")
+    print(f"issuance log: {len(refusals)} refusal(s), {len(downgrades)} class_downgrade note(s)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

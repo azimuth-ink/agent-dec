@@ -1,0 +1,59 @@
+{
+  "chain": {
+    "position": 2,
+    "prev": "sha256:6b0e06e402f73b7795f41cfef66c244bbea661786c5b20ddeb398e0565850a24"
+  },
+  "dec_version": "0.1",
+  "environment": {
+    "image_digest": "sha256:7ba451133c403e85ee98073f28fd640bc9aa5000f0d6fce0f0b06ff7ac4cd9c5",
+    "model": {
+      "id": "example-lm",
+      "params": {
+        "max_tokens": 256,
+        "temperature": 0.2,
+        "top_p": 0.9
+      },
+      "version": "2026-06"
+    },
+    "runtime": "agent-runtime/2.1"
+  },
+  "evidence": {
+    "detail": {
+      "contract": "ops-explainer.v1",
+      "freshness": "2026-07-10",
+      "probes": {
+        "agreement": 0.97,
+        "runs": 5
+      },
+      "suite_digest": "sha256:b4074f605451d7fb6a2e44b1e55dcdf6353e6c830f7f36bf8e062fc3c5dbdd12"
+    },
+    "type": "conformance_report"
+  },
+  "inputs": {
+    "commitment": "sha256:22eabb9992b5a53f197f7be7c3afacbf6a044680e2c2e94f4ab249d5013ebb5a",
+    "scheme": "salted-jcs-sha256"
+  },
+  "issued_at": "2026-07-23T23:21:35Z",
+  "issuer": {
+    "id": "operator.example",
+    "key_id": "k-2026-07"
+  },
+  "method": {
+    "digest": "sha256:cc725b2012004bcbb822e026ded1275a0b026d21770d6a08b8d097a92f6d1615",
+    "ref": "prompts/load-limit-explainer",
+    "version": "1.2.0"
+  },
+  "outputs": {
+    "commitment": "sha256:41376f452201da2975ac6851f65ad98cdf2a3aa62d5a55d2e10efb8378a011ab",
+    "scheme": "salted-jcs-sha256"
+  },
+  "signature": {
+    "alg": "Ed25519",
+    "value": "FKIdRLUeDikyIhn/KGY9h4/FLCsYRIQn7jvonQx108Z8S6YM2DDQclt8cQyyQ8419zLRr8kXGReSyvQdq1mJDQ=="
+  },
+  "subject": {
+    "class": "ND2",
+    "run_id": "r-58584a6dee1e",
+    "step_id": "s2"
+  }
+}

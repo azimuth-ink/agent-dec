@@ -1,0 +1,51 @@
+{
+  "chain": {
+    "position": 6,
+    "prev": "sha256:e8ecd3f124ac96f603e9cbf5cbd44f7b90639ade51905f278cb7c5a1d87d1df1"
+  },
+  "dec_version": "0.2",
+  "environment": {
+    "image_digest": "sha256:7ba451133c403e85ee98073f28fd640bc9aa5000f0d6fce0f0b06ff7ac4cd9c5",
+    "runtime": "det-runtime/1.4"
+  },
+  "evidence": {
+    "detail": {
+      "replay": "bit",
+      "runtime_constraints": "det-runtime-profile-1"
+    },
+    "type": "replay_recipe"
+  },
+  "inputs": {
+    "commitment": "sha256:df1d5534631252e77f4b287b0f54d668c213a1bc8bb48d00dec97ac64136793b",
+    "scheme": "salted-jcs-sha256"
+  },
+  "issued_at": "2026-10-11T02:00:54Z",
+  "issuer": {
+    "id": "operator.example",
+    "key_id": "k-2026-10"
+  },
+  "method": {
+    "digest": "sha256:dd62a5387d422a699f06d1458e9c1ca20cb8b658de6aa01af81867405cb8d050",
+    "ref": "methods/notification-envelope",
+    "version": "1.0.0"
+  },
+  "outputs": {
+    "commitment": "sha256:d20774a3b75335d5c4782764c550a378b1cd2d7033bee79abcf2d0af11dbaf18",
+    "scheme": "salted-jcs-sha256"
+  },
+  "signature": {
+    "alg": "Ed25519",
+    "value": "GlvNUSmd9wE7MKZyQAf86KpImVSuNNdzy2AqtzoOkeljUy8dvaPzPEJ/K9712tw8dZO9yw8Q52sELoBxxKX5DA=="
+  },
+  "subject": {
+    "class": "ND0",
+    "flow": {
+      "id": "quote-issue",
+      "step": "s6",
+      "version": "2.0.0"
+    },
+    "run_id": "b8e06f909fc7110707032a18b942e128",
+    "step_id": "s6",
+    "trace_id": "b8e06f909fc7110707032a18b942e128"
+  }
+}

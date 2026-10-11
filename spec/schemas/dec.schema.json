@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://azimuth.ink/schemas/dec/v0.1/dec.schema.json",
-  "title": "Deterministic Execution Certificate v0.1",
-  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785); the reference tooling uses a JCS-compatible subset (sorted keys, minimal separators, UTF-8) sufficient for this schema's value types. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
+  "$id": "https://azimuth.ink/schemas/dec/v0.2/dec.schema.json",
+  "title": "Deterministic Execution Certificate v0.2",
+  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
   "oneOf": [
     { "$ref": "#/$defs/stepCertificate" },
     { "$ref": "#/$defs/runCertificate" }
@@ -10,6 +10,49 @@
   "$defs": {
     "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
     "rfc3339": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$" },
+    "decVersion": {
+      "enum": ["0.1", "0.2"],
+      "description": "\"0.2\" is current. \"0.1\" is accepted (verifier warns) and verified under v0.1 rules: a v0.1 certificate carries no subject.flow / subject.trace_id / manifest flow_step (enforced below)."
+    },
+    "runId": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
+    "stepId": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+    "ndClass": {
+      "enum": ["ND0", "ND1", "ND2", "ND3"],
+      "description": "ND0 deterministic | ND1 bounded selection | ND2 constrained generation | ND3 open generation."
+    },
+    "flowId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "maxLength": 63,
+      "description": "A flow.spec metadata.id (same pattern family as the companion flow schema)."
+    },
+    "semver": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
+    "traceId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "W3C Trace Context trace id (32 lowercase hex) of the run's trigger span."
+    },
+    "stepFlowBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "step"],
+      "properties": {
+        "id": { "$ref": "#/$defs/flowId" },
+        "version": { "$ref": "#/$defs/semver", "description": "The flow version at execution time." },
+        "step": { "$ref": "#/$defs/stepId", "description": "The declared step id; equals subject.step_id (FB1)." }
+      },
+      "description": "The declared flow.spec step this certificate is bound to; present iff the run executes a declared flow (binding B4)."
+    },
+    "runFlowBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "$ref": "#/$defs/flowId" },
+        "version": { "$ref": "#/$defs/semver" }
+      },
+      "description": "The declared flow the run executed; present iff any step certificate in the manifest carries subject.flow (FB3)."
+    },
     "issuer": {
       "type": "object",
       "additionalProperties": false,
@@ -42,18 +85,17 @@
       "additionalProperties": false,
       "required": ["dec_version", "subject", "method", "inputs", "outputs", "environment", "evidence", "chain", "issuer", "issued_at", "signature"],
       "properties": {
-        "dec_version": { "const": "0.1" },
+        "dec_version": { "$ref": "#/$defs/decVersion" },
         "subject": {
           "type": "object",
           "additionalProperties": false,
           "required": ["run_id", "step_id", "class"],
           "properties": {
-            "run_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
-            "step_id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
-            "class": {
-              "enum": ["ND0", "ND1", "ND2", "ND3"],
-              "description": "ND0 deterministic | ND1 bounded selection | ND2 constrained generation | ND3 open generation."
-            }
+            "run_id": { "$ref": "#/$defs/runId", "description": "Equals trace_id unless an explicit run id was declared (FB2)." },
+            "step_id": { "$ref": "#/$defs/stepId" },
+            "class": { "$ref": "#/$defs/ndClass" },
+            "flow": { "$ref": "#/$defs/stepFlowBinding" },
+            "trace_id": { "$ref": "#/$defs/traceId" }
           }
         },
         "method": {
@@ -62,8 +104,8 @@
           "required": ["ref", "version", "digest"],
           "properties": {
             "ref": { "type": "string", "pattern": "^[a-z0-9._/-]{1,200}$" },
-            "version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
-            "digest": { "$ref": "#/$defs/sha256" }
+            "version": { "$ref": "#/$defs/semver" },
+            "digest": { "$ref": "#/$defs/sha256", "description": "Equals the declared flow step's method.digest when bound (binding B5)." }
           }
         },
         "inputs": { "$ref": "#/$defs/commitment" },
@@ -93,7 +135,7 @@
                   }
                 }
               },
-              "description": "Required for levels ND1–ND3 (enforced by the verifier); absent for ND0."
+              "description": "Required for levels ND1-ND3 (enforced by the verifier and the issuing authority); absent for ND0."
             }
           }
         },
@@ -123,6 +165,12 @@
         "issued_at": { "$ref": "#/$defs/rfc3339" },
         "expires_at": { "$ref": "#/$defs/rfc3339" },
         "signature": { "$ref": "#/$defs/signature" }
+      },
+      "if": { "properties": { "dec_version": { "const": "0.1" } }, "required": ["dec_version"] },
+      "then": {
+        "properties": {
+          "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] } ] } }
+        }
       }
     },
     "runCertificate": {
@@ -130,13 +178,17 @@
       "additionalProperties": false,
       "required": ["dec_version", "kind", "subject", "manifest", "head", "time_bounds", "issuer", "issued_at", "signature"],
       "properties": {
-        "dec_version": { "const": "0.1" },
+        "dec_version": { "$ref": "#/$defs/decVersion" },
         "kind": { "const": "run" },
         "subject": {
           "type": "object",
           "additionalProperties": false,
           "required": ["run_id"],
-          "properties": { "run_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" } }
+          "properties": {
+            "run_id": { "$ref": "#/$defs/runId" },
+            "flow": { "$ref": "#/$defs/runFlowBinding" },
+            "trace_id": { "$ref": "#/$defs/traceId", "description": "Equals every step certificate's trace_id (FB3)." }
+          }
         },
         "manifest": {
           "type": "object",
@@ -152,11 +204,13 @@
                 "additionalProperties": false,
                 "required": ["step_id", "class", "cert_digest"],
                 "properties": {
-                  "step_id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
-                  "class": { "enum": ["ND0", "ND1", "ND2", "ND3"] },
-                  "cert_digest": { "$ref": "#/$defs/sha256" }
+                  "step_id": { "$ref": "#/$defs/stepId" },
+                  "class": { "$ref": "#/$defs/ndClass", "description": "The canonical class field; no nd_class mirror exists." },
+                  "cert_digest": { "$ref": "#/$defs/sha256" },
+                  "flow_step": { "$ref": "#/$defs/stepId", "description": "Present iff the step certificate with this cert_digest carries subject.flow, and then equals its subject.flow.step (FB3). An entry without it inside a flow-bound run is a step that ran outside the declaration (conformance reading)." }
                 }
-              }
+              },
+              "description": "The realized step DAG in chain order (binding B6)."
             }
           }
         },
@@ -181,6 +235,13 @@
         "issuer": { "$ref": "#/$defs/issuer" },
         "issued_at": { "$ref": "#/$defs/rfc3339" },
         "signature": { "$ref": "#/$defs/signature" }
+      },
+      "if": { "properties": { "dec_version": { "const": "0.1" } }, "required": ["dec_version"] },
+      "then": {
+        "properties": {
+          "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] } ] } },
+          "manifest": { "properties": { "steps": { "items": { "not": { "required": ["flow_step"] } } } } }
+        }
       }
     }
   }

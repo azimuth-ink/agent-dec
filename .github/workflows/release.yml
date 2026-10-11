@@ -13,8 +13,11 @@ jobs:
         with: { python-version: "3.12" }
       - name: Gates
         run: |
-          pip install jsonschema pyyaml cryptography
+          pip install -r requirements-dev.txt
+          python3 -m pytest -q
           python3 tools/verify_dec.py
+          python3 tools/verify_dec.py --dir examples/flow-bound --flow-registry examples/flow-bound/flows --require-convergent
+          if python3 tools/verify_dec.py --dir examples/flow-bound/negative --flow-registry examples/flow-bound/flows; then echo "negative example must fail" >&2; exit 1; fi
           python3 tools/authority_demo.py
           python3 tools/check_topology.py
       - name: Build source archive

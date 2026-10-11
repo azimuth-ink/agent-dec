@@ -1,14 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://azimuth.ink/schemas/diagram.spec/v0.1/diagram.schema.json",
-  "title": "Diagram language v0.1 — Topology | Layer | View",
-  "description": "Layered architecture diagram language. A Topology owns node/edge identity and layout. Layers are separately owned overlay documents that annotate the SAME node/edge ids by reference (never redefining topology). Views compose a base plus a layer set plus display state as a versioned render preset. All cross-file references are repo-root-relative POSIX paths: no leading '/', no '..' segments, no URLs. Fragment imports use $use with shallow merge (local keys win, arrays replace). Envelope validation lives here; per-domain annotation data is validated by tools/validate_diagram.py against the domain profiles in $defs (network / authn / authz; x-* domains via metadata.annotation_schema). The 'flow' domain is reserved: flows project as a DERIVED layer from flow.spec documents and are never authored as Layer files.",
+  "$id": "https://azimuth.ink/schemas/diagram.spec/v0.2/diagram.schema.json",
+  "title": "Diagram language v0.2 — Topology | Layer | View | Interaction",
+  "description": "Layered architecture diagram language. A Topology owns node/edge identity and layout. Layers are separately owned overlay documents that annotate the SAME node/edge ids by reference (never redefining topology). Views compose a base plus a layer set plus display state as a versioned render preset. Interactions (new in v0.2) bind participants to topology node ids and carry an ordered list of typed-event messages, optionally bound to one flow's steps and nondeterminism classes — the governed replacement for hand-drawn sequence diagrams. All cross-file references are repo-root-relative POSIX paths: no leading '/', no '..' segments, no URLs. Fragment imports use $use with shallow merge (local keys win, arrays replace). Envelope validation lives here; per-domain annotation data is validated by tools/validate_diagram.py against the domain profiles in $defs (network / authn / authz; x-* domains via metadata.annotation_schema). The 'flow' domain is reserved: flows project as a DERIVED layer from flow.spec documents and are never authored as Layer files; Views pin facts from that derived layer with 'flow:<flow-id>:<step-id>:<field>' badge selectors. apiVersion diagram.spec/v0.2 is current; diagram.spec/v0.1 documents (Topology/Layer/View) remain valid.",
   "oneOf": [
     { "$ref": "#/$defs/topology" },
     { "$ref": "#/$defs/layer" },
-    { "$ref": "#/$defs/view" }
+    { "$ref": "#/$defs/view" },
+    { "$ref": "#/$defs/interaction" }
   ],
   "$defs": {
+    "apiVersion": {
+      "enum": ["diagram.spec/v0.2", "diagram.spec/v0.1"],
+      "description": "diagram.spec/v0.2 is current; v0.1 documents remain valid (Topology/Layer/View only — Interaction is v0.2)."
+    },
     "kebab": { "type": "string", "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$", "maxLength": 63 },
     "semver": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
     "repoPath": {
@@ -39,7 +44,7 @@
       "additionalProperties": false,
       "required": ["apiVersion", "kind", "metadata", "nodes", "edges"],
       "properties": {
-        "apiVersion": { "const": "diagram.spec/v0.1" },
+        "apiVersion": { "$ref": "#/$defs/apiVersion" },
         "kind": { "const": "Topology" },
         "metadata": {
           "allOf": [{ "$ref": "#/$defs/metadataCore" }],
@@ -88,7 +93,7 @@
       "additionalProperties": false,
       "required": ["apiVersion", "kind", "metadata", "base"],
       "properties": {
-        "apiVersion": { "const": "diagram.spec/v0.1" },
+        "apiVersion": { "$ref": "#/$defs/apiVersion" },
         "kind": { "const": "Layer" },
         "metadata": {
           "allOf": [
@@ -158,7 +163,7 @@
       "additionalProperties": false,
       "required": ["apiVersion", "kind", "metadata", "base", "layers"],
       "properties": {
-        "apiVersion": { "const": "diagram.spec/v0.1" },
+        "apiVersion": { "$ref": "#/$defs/apiVersion" },
         "kind": { "const": "View" },
         "metadata": {
           "allOf": [{ "$ref": "#/$defs/metadataCore" }],
@@ -178,7 +183,7 @@
           "properties": {
             "isolate": {
               "$ref": "#/$defs/kebab",
-              "description": "Layer id to isolate on open: identical layout, only that layer's annotations shown; edges without annotations in the isolated layer render dimmed."
+              "description": "Layer id to isolate on open (or 'flow', the derived flow layer, v0.2): identical layout, only that layer's annotations shown; edges without annotations in the isolated layer render dimmed."
             },
             "edge_badges": { "$ref": "#/$defs/badgeList" },
             "node_badges": { "$ref": "#/$defs/badgeList" }
@@ -191,8 +196,69 @@
       "minItems": 1,
       "items": {
         "type": "string",
-        "pattern": "^[a-z][a-z0-9-]*:[a-z][a-z0-9_.]*$",
-        "description": "'<layer-id>:<dotted.path>' into that layer's annotation data, e.g. 'net-transport:tls.mode'."
+        "pattern": "^((?!flow:)[a-z][a-z0-9-]*:[a-z][a-z0-9_.]*|flow:[a-z][a-z0-9]*(-[a-z0-9]+)*:[a-z][a-z0-9_-]{0,31}:(answerability|completeness|nd_class|slo|criticality))$",
+        "description": "Two forms. '<layer-id>:<dotted.path>' into an authored layer's annotation data, e.g. 'net-transport:tls.mode'. 'flow:<flow-id>:<step-id>:<field>' (v0.2) into the derived flow layer, field in {answerability, completeness, nd_class, slo, criticality}, e.g. 'flow:quote-issue:s4:nd_class'; DG8 resolves the flow and step with --flows-dir."
+      }
+    },
+
+    "ndClass": {
+      "enum": ["ND0", "ND1", "ND2", "ND3"],
+      "description": "Nondeterminism class as declared on the bound flow step (flow.spec/v0.2 nd_class)."
+    },
+
+    "interaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["apiVersion", "kind", "metadata", "base", "participants", "messages"],
+      "properties": {
+        "apiVersion": { "const": "diagram.spec/v0.2", "description": "Interaction is new in v0.2; a v0.1 document cannot be an Interaction." },
+        "kind": { "const": "Interaction" },
+        "metadata": {
+          "allOf": [{ "$ref": "#/$defs/metadataCore" }],
+          "unevaluatedProperties": false
+        },
+        "base": { "$ref": "#/$defs/repoPath", "description": "Structural ref to the Topology whose node ids the participants bind to (DG11)." },
+        "flow": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "version"],
+          "properties": {
+            "id": { "$ref": "#/$defs/kebab" },
+            "version": { "$ref": "#/$defs/semver" }
+          },
+          "description": "Optional: the one flow (id@version) whose steps the messages realize. With --flows-dir, DG11 resolves every flow_step against it. An Interaction binds to at most one flow."
+        },
+        "participants": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "node"],
+            "properties": {
+              "id": { "$ref": "#/$defs/elementId", "description": "Participant id, unique within the document (DG11); several participants may bind to one node." },
+              "node": { "$ref": "#/$defs/elementId", "description": "A node id of the base Topology (DG11)." }
+            }
+          }
+        },
+        "messages": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["seq", "from", "to", "event"],
+            "properties": {
+              "seq": { "type": "integer", "minimum": 1, "description": "Order; strictly increasing across the list (DG11)." },
+              "from": { "$ref": "#/$defs/elementId", "description": "Participant id. from == to denotes an operation on the participant's own boundary (e.g. the entry step at the trigger)." },
+              "to": { "$ref": "#/$defs/elementId", "description": "Participant id." },
+              "event": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "Typed event name — the message's verb; by convention equals the bound step's op." },
+              "flow_step": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$", "description": "Step id of the bound flow (DG11 with --flows-dir)." },
+              "nd_class": { "$ref": "#/$defs/ndClass", "description": "Must equal the bound step's declared nd_class; absent when the step declares none (DG11)." },
+              "kind": { "enum": ["sync", "async"], "description": "Completion kind of the message; a sync message implies its reply." }
+            }
+          }
+        }
       }
     },
 

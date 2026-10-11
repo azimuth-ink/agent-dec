@@ -1,16 +1,19 @@
 # Releasing
 
 ## Versioning
-- Repo releases are semver git tags (`vX.Y.Z`). The repo version and the
-  schema `apiVersion`s evolve independently: a repo release may or may not
-  bump a schema version; schema versioning rules live in the spec documents.
+- Repo releases are semver git tags (`vX.Y.Z`); `pyproject.toml`,
+  `CITATION.cff`, `.zenodo.json`, `src/agent_dec/__init__.py` and the
+  `CHANGELOG.md` heading must agree (a test enforces it). The software
+  version and the specification versions (`dec_version`, `dec-trust/0.x`)
+  evolve independently: a release may or may not bump a spec version; spec
+  versioning rules live in the spec documents (README "Versioning").
 
 ## Procedure
 1. Ensure `main` is green (the `validate` workflow).
 2. Tag and push:
    ```bash
-   git tag -a v0.1.0 -m "v0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.2.0 -m "v0.2.0"
+   git push origin v0.2.0
    ```
 3. The `release` workflow re-runs every gate, builds the source zip and the
    paper PDF (from `paper/deterministic-execution-certificates-preprint.md` via `tools/typeset_paper.py`), and publishes a

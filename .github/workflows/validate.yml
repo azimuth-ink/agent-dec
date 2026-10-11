@@ -1,14 +1,61 @@
 name: verify
 on: [push, pull_request]
 jobs:
-  dec:
+  gates:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
-        with: { python-version: "3.12" }
-      - run: pip install jsonschema cryptography
-      - run: python3 tools/verify_dec.py
-      - run: python3 tools/authority_demo.py
-      - run: pip install pyyaml
-      - run: python3 tools/check_topology.py
+        with: { python-version: "${{ matrix.python-version }}" }
+      - run: pip install -r requirements-dev.txt
+
+      - name: Unit and rule tests (pytest — schema, RFC 8785, step 1b, conformance reading, authority gate, byte-flip, packaging)
+        run: python3 -m pytest -q
+
+      - name: Verify the canonical signed example (cargo-load-margin, no flow binding)
+        run: python3 tools/verify_dec.py
+
+      - name: Verify the flow-bound example WITHOUT a registry (registry half of 1b must read UNCHECKED)
+        run: |
+          python3 tools/verify_dec.py --dir examples/flow-bound | tee fb-noreg.out
+          grep -q 'registry half FB4 UNCHECKED' fb-noreg.out
+          grep -q '^RUN VERDICT: verified' fb-noreg.out
+
+      - name: Verify the flow-bound example WITH the registry (FB4 passed; conformance reading convergent)
+        run: |
+          python3 tools/verify_dec.py --dir examples/flow-bound --flow-registry examples/flow-bound/flows --require-convergent | tee fb-reg.out
+          grep -q 'registry half FB4 passed' fb-reg.out
+          grep -q '^RUN VERDICT: verified' fb-reg.out
+          grep -q 'reading:  convergent' fb-reg.out
+
+      - name: Negative example must fail with exactly one finding, flow-binding-mismatch (step-id)
+        run: |
+          set +e
+          python3 tools/verify_dec.py --dir examples/flow-bound/negative --flow-registry examples/flow-bound/flows --disclosure examples/flow-bound/disclosure | tee neg.out
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          test "$(grep -c '  FAILED ' neg.out)" -eq 1
+          grep -q 'FAILED    flow-binding-mismatch  step-s4.flow-step-s3.dec.json: (step-id)' neg.out
+          grep -q '^RUN VERDICT: FAILED (1 finding(s); weakest step verdict: flow-binding-mismatch)' neg.out
+
+      - name: Legacy v0.1 certificates still verify (with the dec_version warning)
+        run: |
+          python3 tools/verify_dec.py --dir tests/fixtures/legacy-v0.1 | tee legacy.out
+          grep -q 'WARNING   dec_version 0.1' legacy.out
+          grep -q '^RUN VERDICT: verified' legacy.out
+
+      - name: Authority lifecycle + policy gate (issue → rotate → revoke; flow-bound issuance and the v0.2 refusals)
+        run: python3 tools/authority_demo.py
+
+      - name: Governed diagrams — SOURCE drift check, topology + Interaction documents (vendored validator, DG1–DG11)
+        run: python3 tools/check_topology.py
+
+      - name: Canonical descriptor and method artifact are byte-identical to canon
+        run: |
+          cmp examples/flow-bound/flows/quote-issue.flow.yaml tests/fixtures/quote-issue.canon.yaml
+          echo "fad9362bcab1866e2e08bfb0f98c5a199b01b231ad13b855dcee86444e43d6b6  examples/methods/limits-check-3.1.0.json" | sha256sum -c -

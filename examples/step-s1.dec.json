@@ -3,7 +3,7 @@
     "position": 1,
     "prev": "genesis"
   },
-  "dec_version": "0.1",
+  "dec_version": "0.2",
   "environment": {
     "image_digest": "sha256:7ba451133c403e85ee98073f28fd640bc9aa5000f0d6fce0f0b06ff7ac4cd9c5",
     "runtime": "det-runtime/1.4"
@@ -16,13 +16,13 @@
     "type": "replay_recipe"
   },
   "inputs": {
-    "commitment": "sha256:8eaf812ab70002a1cadc5f6d82e931196a0ee00bcc0ee97d7fb6c1acbf5cf1e8",
+    "commitment": "sha256:829741319c1989f37055ad863feb5f5aa40c1eb9dd36aa46c9f03bba3086715d",
     "scheme": "salted-jcs-sha256"
   },
-  "issued_at": "2026-07-23T23:21:35Z",
+  "issued_at": "2026-10-11T02:00:54Z",
   "issuer": {
     "id": "operator.example",
-    "key_id": "k-2026-07"
+    "key_id": "k-2026-10"
   },
   "method": {
     "digest": "sha256:68bed154fbd4bebf93643922576cc323ff67940b6291c2c37a0cdaf0ce3b637c",
@@ -30,16 +30,16 @@
     "version": "2.3.1"
   },
   "outputs": {
-    "commitment": "sha256:865b1e2b334db8f428014d6e6730acebd9157225b9e55fa7632541eeb0da0b45",
+    "commitment": "sha256:047ca1aae6321d2c9a9fef729b322d67c76f95580aca541fe8ad0d5d4d6d95a0",
     "scheme": "salted-jcs-sha256"
   },
   "signature": {
     "alg": "Ed25519",
-    "value": "ajnEPlYp0PPWJ01h85nYEXiLLXR+Ujw+vHmyTASFVt86e+MlsSS32ELpE6ryerVEDW7wtocABJ0BgNPyp8GGBQ=="
+    "value": "FzfZZ8guLEjTaFGzc4dscvYYFyggGT7on872UirlSfIkBaFhbWqDxzfdg+9t+1W83ACfUa3j2Nw4IsPiyZD0Dg=="
   },
   "subject": {
     "class": "ND0",
-    "run_id": "r-58584a6dee1e",
+    "run_id": "r-7d0de27c409b",
     "step_id": "s1"
   }
 }

@@ -1,7 +1,8 @@
 {
   "title": "agent-dec: Deterministic Execution Certificates for Hybrid LLM-Agent Workflows",
+  "version": "0.2.0",
   "upload_type": "software",
-  "description": "Open specification, JSON Schema, signed worked example, and reference verifier for Deterministic Execution Certificates: per-step, hash-chained, signed evidence artifacts for LLM agent runs, with nondeterminism-level-aware evidence (replayable certificates for deterministic steps, bounded-nondeterminism attestations for generative steps). Companion preprint included under paper/ (paper and spec prose: CC0 1.0, defensive publication; code: Apache-2.0).",
+  "description": "Open specification v0.2, JSON Schema, signed worked examples, and reference verifier and issuing authority for Deterministic Execution Certificates: per-step, hash-chained, signed evidence artifacts for LLM agent runs, with nondeterminism-level-aware evidence (replayable certificates for deterministic steps, bounded-nondeterminism attestations for generative steps). Release 0.2.0 implements specification v0.2: an optional binding from each step certificate to a declared flow.spec step (subject.flow) and to the run's OpenTelemetry trace (subject.trace_id; run_id defaults to the trace id), a run certificate whose manifest is the realized step DAG (flow_step per entry), verification step 1b (flow binding, findings flow-binding-mismatch) and the conformance reading of the manifest against the declared flow (convergent | divergent | absent), reported apart from the evidence verdict; an issuance-time policy gate that enforces the method-digest and class rules against the flow registry; trust bundle dec-trust/0.2 with flow_registries[]; RFC 8785 canonicalization via library. Ships two signed examples: the cargo-load-margin run (no flow binding) and the flow-bound quote-issue@2.0.0 run shared with the companion publications, plus a negative example. Companion preprint included under paper/ (paper and spec prose: CC0 1.0, defensive publication; code: Apache-2.0).",
   "creators": [
     {
       "name": "Gray, Jeff",
@@ -18,6 +19,8 @@
     "AI governance",
     "hash chain",
     "Ed25519",
+    "declared flows",
+    "conformance",
     "defensive publication",
     "prior art"
   ]
