@@ -3,100 +3,124 @@
 Component and interaction documentation for the DEC reference implementation.
 Normative definitions live in [`../spec/01-certificate-format.md`](../spec/01-certificate-format.md)
 and [`../spec/02-issuing-authority.md`](../spec/02-issuing-authority.md); this
-document is explanatory. The component topology is also expressed as a
+document is explanatory. The component topology is expressed as a
 **governed diagram document** — [`diagrams/dec-components.topology.yaml`](diagrams/dec-components.topology.yaml),
-conforming to the companion Polydiagram diagram language (`diagram.spec/v0.1`)
-and validated in CI — the sequence diagrams below are Mermaid because no
-governed *interaction* view exists yet in that language (an open question
-recorded there).
+conforming to the companion Polydiagram `diagram.spec` specification and
+validated in CI. As of v0.2 the issuance and verification **interactions are
+governed documents too**: [`diagrams/dec-issuance.interaction.yaml`](diagrams/dec-issuance.interaction.yaml)
+and [`diagrams/dec-verification.interaction.yaml`](diagrams/dec-verification.interaction.yaml)
+are `diagram.spec/v0.2` `Interaction` documents whose participants are bound
+to the topology's node ids and whose messages are typed events, validated in
+CI by the companion validator's DG11 rule (every participant resolves to a
+base topology node; every message endpoint resolves to a participant; `seq`
+strictly increasing). They **replace** the v0.1 Mermaid sequence diagrams,
+which were the companion spec's own example of an ungoverned interaction
+view; keeping both would invite drift. The sections below describe each
+interaction in prose and as a message table so a reader of this file needs
+no YAML; the YAML is the artifact CI checks.
+
+Terminology follows the three companion publications (paper §1.4): a
+**step** is one component performing one operation, the unit of a run and of
+a declared **flow**; a **run** is one execution instance (`run_id`, by default
+the trace id of the trigger span); a **certificate** is the replayable
+artifact for an ND0/ND1 step and an **attestation** the artifact for an
+ND2/ND3 step; the **run certificate** is the signed chain head whose manifest
+is the realized step DAG.
 
 ## Components
 
-| Component | Role | Reference code |
-|---|---|---|
-| Agent runtime | Executes the hybrid step DAG; calls the authority at step boundaries | (adapter contract, spec/01 §Adapters) |
-| Issuing authority | Policy gate + signing; computes chain fields; owns run chain state | `tools/dec_authority.py` (`Authority`) |
-| Key provider | Custody abstraction: dev = files, production = KMS/HSM | `KeyProvider` / `FileKeyProvider` |
-| Method registry | Digest → runtime-profile map; registering = the review event | JSON, Git-authoritative |
-| Certificate store | Append-only home for issued certs (filesystem in the reference) | demo writes per-run dirs |
-| Trust bundle | Published keys with status + validity windows (`dec-trust/0.1`) | `AuthorityStore.trust_bundle()` |
-| Verifier | Offline: structural, signatures, disclosure, ND0 replay | `tools/verify_dec.py` |
-| Transparency log | Future hardening rung; integration point is `run.transparency_log` | out of scope v0.1 |
+| Component | Topology node | Role | Reference code |
+|---|---|---|---|
+| Agent runtime | `runtime` | Executes the hybrid step DAG; calls the authority at step boundaries, passing the flow identity and trace id when the run executes a declared flow | (adapter contract, spec/01 §Adapters) |
+| Issuing authority | `authority` | Policy gate + signing; computes chain fields; owns run chain state; enforces the flow binding (spec/02 gate 2b–2e) | `tools/dec_authority.py` (`Authority`) |
+| Key provider | `keys` | Custody abstraction: dev = files, production = KMS/HSM | `KeyProvider` / `FileKeyProvider` |
+| Method registry | `registry` | Digest → runtime-profile map; registering = the review event | JSON, Git-authoritative |
+| Flow registry (v0.2) | `flows` | Declared flows (`flow.spec/v0.2` documents) resolved by id@version at issuance (binding B5, class rule) and at verification (step 1b, conformance reading); declaring = the review event | directory of `*.flow.yaml`, Git-authoritative; `--flow-registry` |
+| Certificate store | `store` | Append-only home for issued certs (filesystem in the reference) | demo writes per-run dirs |
+| Trust bundle | `bundle` | Published keys with status + validity windows, plus optional `flow_registries[]` (`dec-trust/0.2`) | `AuthorityStore.trust_bundle()` |
+| Verifier | `verifier` | Offline: structural, flow binding (1b), signatures, disclosure, ND0 replay; optional conformance reading, printed apart from the evidence verdict | `tools/verify_dec.py` |
+| Transparency log | — | Future hardening rung; integration point is `run.transparency_log` | out of scope v0.1/v0.2 |
 
-## Issuance (per step)
+The `flows` node is new in the v0.2 topology; the authority reads it on the
+`policy lookup` path beside the method registry, and the verifier reads it on
+a `flow resolution` path beside the trust bundle.
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant AR as Agent runtime
-    participant AU as Issuing authority
-    participant MR as Method registry
-    participant KP as Key provider (KMS/HSM)
-    AR->>AU: step boundary: subject, method{ref,version,digest},<br/>commitments, environment, evidence
-    AU->>AU: assemble cert; chain.position/prev from own run state
-    AU->>MR: lookup method digest
-    alt class = ND0 and digest not registered to det-runtime profile
-        AU-->>AR: PolicyError (reason) — caller may degrade claim (e.g. ND2)
-    else class ND1–ND3 without environment.model
-        AU-->>AR: PolicyError (reason)
-    else policy satisfied
-        AU->>AU: schema-validate assembled cert
-        AU->>KP: sign( JCS(cert minus signature) )
-        KP-->>AU: Ed25519 signature
-        AU-->>AR: signed step certificate
-        AU->>AU: advance chain: prev = sha256(JCS(signed cert))
-    end
-```
+## Issuance (per step) and run closure — `dec-issuance.interaction.yaml`
 
-The two load-bearing details: **chain fields are computed by the authority**,
-never accepted from the caller, so ordering cannot be fabricated; and the
-**refusal carries a reason**, so a runtime can degrade the claim (re-issue the
-step as ND2-attested) instead of failing the step — the graceful-degradation
-hook adapters build against.
+Participants (bound to topology node ids): `runtime`, `authority`,
+`registry`, `flows`, `keys`, `store`. No `flow` binding on the document itself:
+this is the reference implementation's own interaction, not a business flow.
+The `Interaction` kind has no branching construct, so each refusal is a
+separate message whose `event` names the condition; the prose carries the
+"otherwise".
 
-## Run closure
+| seq | from | to | event | kind | note |
+|---|---|---|---|---|---|
+| 1 | runtime | authority | `step-boundary` — subject (run_id, step_id, class, flow?, trace_id?), method {ref, version, digest}, commitments, environment, evidence | sync | the adapter call of spec/01 |
+| 2 | authority | authority | `assemble` — chain.position/prev from own run state; `subject.step_id` set from `flow.step` when bound | sync | chain fields never accepted from the caller |
+| 3 | authority | registry | `method-lookup` — digest → profile | sync | ND0 requires a `det-runtime-*` profile |
+| 4 | authority | flows | `flow-lookup` — flow.id@version → declared step | sync | only when the request carries `subject.flow` |
+| 5 | authority | runtime | `policy-refused` — reason: `nd0-unregistered` \| `model-missing` \| `flow-not-found` \| `method-digest` \| `class-upgrade` | sync | caller may degrade the claim (re-issue as ND2-attested, or unbound) |
+| 6 | authority | authority | `schema-validate` (+ `class_downgrade` note to the issuance log when issued class is less deterministic than declared) | sync | |
+| 7 | authority | keys | `sign` — JCS(cert minus signature) | sync | |
+| 8 | keys | authority | `signature` — Ed25519 | sync | |
+| 9 | authority | runtime | `step-certificate` — signed | sync | |
+| 10 | authority | authority | `advance-chain` — prev = sha256(JCS(signed cert)) | sync | the digest the hosting span records as `dec.step_cert_digest` |
+| 11 | runtime | authority | `close-run` — run_id, agent_version | sync | |
+| 12 | authority | authority | `build-manifest` — [step_id, class, cert_digest, flow_step?]\*; head = digest of final step; subject.flow/trace_id copied from the bound step certificates (refuse if they disagree) | sync | |
+| 13 | authority | keys | `sign` — run certificate, same sign-then-digest rule | sync | |
+| 14 | authority | runtime | `run-certificate` — signed | sync | its digest is `dec.run_cert_digest` on the trigger span |
+| 15 | runtime | store | `append` — step certs + run cert | async | |
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant AR as Agent runtime
-    participant AU as Issuing authority
-    participant CS as Certificate store
-    AR->>AU: close run(run_id, agent_version)
-    AU->>AU: manifest = [step_id, class, cert_digest]*; head = digest of final step
-    AU->>AU: sign run certificate (same sign-then-digest rule)
-    AU-->>AR: run certificate
-    AR->>CS: append step certs + run cert
-```
+The two load-bearing details are unchanged from v0.1: **chain fields are
+computed by the authority**, never accepted from the caller, so ordering
+cannot be fabricated; and the **refusal carries a reason**, so a runtime can
+degrade the claim (re-issue the step as ND2-attested, or re-issue it unbound
+when the flow cannot be resolved) instead of failing the step — the
+graceful-degradation hook adapters build against. A third detail is new in
+v0.2: **the flow identity is copied, checked, and signed, never inferred** —
+the authority binds a certificate to the declared step the runtime names,
+refuses the binding when the declaration disagrees (method digest, class),
+and otherwise carries it under the signature; it does not, and cannot,
+confirm from inside the operator boundary that the step *was* that business
+step (paper §8).
 
-## Verification (offline)
+## Verification (offline) — `dec-verification.interaction.yaml`
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant V as Verifier
-    participant TB as Trust bundle
-    participant CS as Certificate store
-    participant MA as Method artifacts
-    V->>CS: load step-*.dec.json + run.dec.json
-    V->>V: schema; chain arithmetic; manifest/head binding
-    V->>TB: resolve (issuer.id, key_id)
-    alt key unknown / revoked / issued_at outside window
-        V->>V: FAIL (named reason)
-    else resolved
-        V->>V: verify Ed25519 over JCS(cert minus signature)
-    end
-    opt disclosure provided (payload + salt)
-        V->>V: recompute salted commitments per field
-    end
-    opt ND0 with disclosed inputs
-        V->>MA: fetch method by digest
-        V->>V: bit-replay in mini det-runtime; compare outputs
-    end
-    V->>V: per-step verdict; run verdict = weakest step
-```
+Participants: `verifier`, `bundle`, `flows`, `store`, and `methods` — a
+participant for the method artifacts, bound to the `registry` node (the
+artifacts the registry's digests name).
+
+| seq | from | to | event | kind | note |
+|---|---|---|---|---|---|
+| 1 | verifier | store | `load` — step-\*.dec.json + run.dec.json (`dec_version` 0.2; 0.1 accepted with a warning) | sync | |
+| 2 | verifier | verifier | `structural` — schema; chain arithmetic; manifest/head binding | sync | step 1 |
+| 3 | verifier | verifier | `flow-binding-internal` — FB1–FB3: step_id == flow.step; run cert flow/trace_id agree with every step; manifest flow_step mirrors; run_id vs trace_id (`explicit-run-id` note) | sync | step 1b, first half; only when `subject.flow` present |
+| 4 | verifier | flows | `flow-resolve` — flow.id@version → declared steps | sync | step 1b, second half; only with `--flow-registry` or a bundle `flow_registries[]` entry; otherwise FB4 reported *unchecked* |
+| 5 | verifier | verifier | `flow-binding-declared` — FB4: step exists; ND0/ND1 method digest equals declared; class not more deterministic than declared (`class-downgrade` note otherwise) → `flow-binding-mismatch` on failure | sync | |
+| 6 | verifier | bundle | `resolve-key` — (issuer.id, key_id) | sync | |
+| 7 | verifier | verifier | `key-fail` — unknown / revoked / issued_at outside window → FAIL (named reason) | sync | |
+| 8 | verifier | verifier | `verify-signature` — Ed25519 over JCS(cert minus signature) | sync | step 2 |
+| 9 | verifier | verifier | `disclosure` — recompute salted commitments per field (when payload + salt provided) | sync | step 3 |
+| 10 | verifier | methods | `fetch-method` — by digest (ND0 with disclosed inputs) | sync | step 4 |
+| 11 | verifier | verifier | `replay` — bit-replay in mini det-runtime; compare outputs | sync | |
+| 12 | verifier | verifier | `evidence-verdict` — per-step {verified-replayed \| verified-attested \| disclosed-mismatch \| chain-broken \| signature-invalid \| flow-binding-mismatch}; run verdict = weakest step | sync | step 5 |
+| 13 | verifier | verifier | `conformance-reading` — convergent \| absent(…) \| divergent(off-plan …), from the manifest's `flow_step` order against the declared DAG; printed **after** and apart from the evidence verdict; never changes it | sync | only with a resolved flow (spec/01 *Conformance reading*) |
+
+Message 13 is the one most easily over-read, so the interaction document
+names it separately and the verifier prints it under its own heading: a
+divergent run with intact evidence is a verified run that went off-plan; a
+convergent run with a broken signature is unverified. Conformance is a
+statement about the *shape* of what ran, after the fact; it is not an
+authorization and says nothing about whether the plan was wise (paper §6.4).
 
 ## Key lifecycle
+
+The key-lifecycle state machine and the chain-structure sketch below are not
+interaction views — the `Interaction` kind models participants exchanging
+typed events over time, not states or data structure — so they remain inline
+Mermaid until the companion specification has a kind for them. They carry no
+node ids and nothing in CI depends on them.
 
 ```mermaid
 stateDiagram-v2
@@ -119,17 +143,22 @@ stateDiagram-v2
 ```mermaid
 flowchart LR
     G((genesis)) --> S1
-    subgraph RUN["run r-… (hybrid DAG, linearized)"]
+    subgraph RUN["run (hybrid step DAG, chain order)"]
       S1["s1 · ND0<br/>certified — replayable"]
       S2["s2 · ND2<br/>attested — conformance"]
       S3["s3 · ND0<br/>certified — replayable"]
     end
     S1 -- "chain.prev = sha256(JCS(signed s1))" --> S2
     S2 -- "chain.prev = sha256(JCS(signed s2))" --> S3
-    S3 -- head --> RC["run certificate<br/>manifest: digests of s1..s3<br/>signed"]
+    S3 -- head --> RC["run certificate<br/>manifest: digests of s1..s3 (+ flow_step when bound)<br/>signed"]
 ```
 
 Sign-then-digest rule everywhere: the signature covers the canonical form
 *without* `signature`; the chain digest covers the canonical form *with* it —
-so the chain protects the signatures too. The paper's Figures 1–2 render the
-chain/boundary structure and this dataflow for the PDF form of the record.
+so the chain protects the signatures too, and the same digest is what a
+hosting span records as `dec.step_cert_digest`, so span and chain agree. The
+sketch shows the cargo-load-margin run (the canonical signed example, no flow
+binding); the flow-bound `quote-issue` run under `examples/flow-bound/` has
+the same structure over six steps with `flow_step` on every manifest entry.
+The paper's Figures 1–2 render the chain/boundary structure and the
+issuance/verification dataflow for the PDF form of the record.
