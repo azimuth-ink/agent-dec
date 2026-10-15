@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://azimuth.ink/schemas/dec/v0.2/dec.schema.json",
   "title": "Deterministic Execution Certificate v0.2",
-  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading); artifact kind completion (completion evidence after an effect step; status completed | failed | unknown | reconciled), subject.idempotency_key_commitment and subject.attempt_id on step certificates, manifest.steps[].completion {status: none, reason} (bindings B10, B17). A document validates as exactly one of stepCertificate | runCertificate | completionEvidence. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
+  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading); artifact kind completion (completion evidence after an effect step; status completed | failed | unknown | reconciled), subject.idempotency_key_commitment and subject.attempt_id on step certificates, manifest.steps[].completion {status: none, reason} (bindings B10, B17); method.kind artifact | hosted (default artifact) with evidence type configuration_record (replay none; hosted is never ND0). A document validates as exactly one of stepCertificate | runCertificate | completionEvidence. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
   "oneOf": [
     { "$ref": "#/$defs/stepCertificate" },
     { "$ref": "#/$defs/runCertificate" },
@@ -136,7 +136,12 @@
           "properties": {
             "ref": { "type": "string", "pattern": "^[a-z0-9._/-]{1,200}$" },
             "version": { "$ref": "#/$defs/semver" },
-            "digest": { "$ref": "#/$defs/sha256", "description": "Equals the declared flow step's method.digest when bound (binding B5)." }
+            "digest": { "$ref": "#/$defs/sha256", "description": "Equals the declared flow step's method.digest when bound (binding B5). For kind artifact: the digest of the executable artifact; for kind hosted: the digest of the method's configuration record." },
+            "kind": {
+              "enum": ["artifact", "hosted"],
+              "default": "artifact",
+              "description": "Revision 2026-10-11 (mirrors flow.spec): artifact (default when absent) — digest of the reviewed executable artifact; hosted — a method whose executable cannot be content-digested (a vendor-hosted model or classifier): digest of its configuration record {provider, model_id, version, template_digest}; never replayable, never ND0 (a set-bounded hosted output is ND1 with evidence configuration_record; hosted generation stays ND2/ND3)."
+            }
           }
         },
         "inputs": { "$ref": "#/$defs/commitment" },
@@ -175,10 +180,12 @@
           "additionalProperties": false,
           "required": ["type", "detail"],
           "properties": {
-            "type": { "enum": ["replay_recipe", "selection_record", "conformance_report", "trace_ref"] },
+            "type": { "enum": ["replay_recipe", "selection_record", "conformance_report", "trace_ref", "configuration_record"] },
             "detail": { "type": "object" }
           },
-          "description": "Level-appropriate evidence: ND0 replay_recipe {runtime_constraints, replay: bit|tolerance}; ND1 selection_record {candidate_set_digest, selection_commitment}; ND2/ND3 conformance_report {contract, suite_digest, probes:{runs, agreement}, freshness}."
+          "if": { "properties": { "type": { "const": "configuration_record" } }, "required": ["type"] },
+          "then": { "properties": { "detail": { "required": ["replay"], "properties": { "replay": { "const": "none" } } } } },
+          "description": "Level-appropriate evidence: ND0 replay_recipe {runtime_constraints, replay: bit|tolerance}; ND1 selection_record {candidate_set_digest, selection_commitment}; ND2/ND3 conformance_report {contract, suite_digest, probes:{runs, agreement}, freshness}; ND1 with method.kind hosted: configuration_record {replay: none, ...} — attested by configuration provenance, never replayed (revision 2026-10-11)."
         },
         "chain": { "$ref": "#/$defs/chainLink" },
         "issuer": { "$ref": "#/$defs/issuer" },
@@ -186,12 +193,22 @@
         "expires_at": { "$ref": "#/$defs/rfc3339" },
         "signature": { "$ref": "#/$defs/signature" }
       },
-      "if": { "properties": { "dec_version": { "const": "0.1" } }, "required": ["dec_version"] },
-      "then": {
-        "properties": {
-          "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] }, { "required": ["idempotency_key_commitment"] }, { "required": ["attempt_id"] } ] } }
+      "allOf": [
+        {
+          "if": { "properties": { "dec_version": { "const": "0.1" } }, "required": ["dec_version"] },
+          "then": {
+            "properties": {
+              "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] }, { "required": ["idempotency_key_commitment"] }, { "required": ["attempt_id"] } ] } },
+              "method": { "not": { "required": ["kind"] } },
+              "evidence": { "properties": { "type": { "not": { "const": "configuration_record" } } } }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "method": { "properties": { "kind": { "const": "hosted" } }, "required": ["kind"] } } },
+          "then": { "properties": { "subject": { "properties": { "class": { "enum": ["ND1", "ND2", "ND3"] } } } } }
         }
-      }
+      ]
     },
     "completionStatus": {
       "enum": ["completed", "failed", "unknown", "reconciled"],

@@ -24,6 +24,9 @@ Exercises spec/02-issuing-authority.md end-to-end in a temp directory:
        verifier resolves the registry from the bundle alone
      - (D11) closure records outcome, termination (+ terminated_at) and per-step
        via; an outcome the flow does not declare is REFUSED (outcome-undeclared)
+     - (D13) ND0 with method.kind hosted is REFUSED; ND1 hosted is accepted only
+       for a configuration record entered with profile hosted and evidence
+       configuration_record / replay none
      - (H4) completion evidence is chained after an effect step; attempt 2
        after an `unknown` completion is REFUSED (retry-without-reconciliation)
        until a `reconciled` completion exists; closing over a missing
@@ -184,6 +187,9 @@ def main():
         registry = {}
         for p in sorted(METHODS.glob("*.json")):
             registry[sha(p.read_bytes())] = {"profile": "det-runtime-profile-1", "ref": "methods/" + p.stem.rsplit("-", 1)[0]}
+        import make_example as me
+        for name, doc in me.CONFIGURATION_RECORDS.items():            # hosted methods: profile hosted (D13)
+            registry[sha(me.jcs(doc))] = {"profile": "hosted", "ref": "methods/" + name.rsplit("-", 1)[0]}
         # the flow registry is published in the trust bundle as a repo-root-relative ref (resolved
         # relative to the bundle's directory by the verifier) — copy it beside the bundle
         shutil.copytree(FLOWS, tmp / "flows")
@@ -285,6 +291,20 @@ def main():
         expect("effect run verifies: chain crosses kinds (head = reconciled completion); no finding",
                rc == 0 and run_e["head"] != run_e["manifest"]["steps"][-1]["cert_digest"] and "FINDING" not in out
                and "status=reconciled" in out)
+
+        # 4c (D13): hosted methods — ND0 hosted REFUSED; ND1 hosted accepted only for the entered configuration record
+        import make_example as me
+        hosted = {"ref": "methods/dispute-classifier", "version": "1.2.0", "kind": "hosted",
+                  "digest": sha(me.jcs(me.CONFIGURATION_RECORDS["dispute-classifier-1.2.0"]))}
+        conf = {"type": "configuration_record", "detail": {"replay": "none", "record_digest": hosted["digest"]}}
+        refused("ND0 with method.kind hosted", "hosted-method", lambda: auth.issue_step(
+            "r-h", "s1", "ND0", hosted, salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0], DET_ENV, REPLAY))
+        refused("ND1 hosted with a replay claim", "hosted-method", lambda: auth.issue_step(
+            "r-h", "s1", "ND1", hosted, salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0], GEN_ENV,
+            {"type": "configuration_record", "detail": {"replay": "bit"}}))
+        ch = auth.issue_step("r-h", "s1", "ND1", hosted, salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0], GEN_ENV, conf)
+        expect("ND1 hosted accepted for the entered configuration record (digest = the companion flow's)",
+               ch["method"]["kind"] == "hosted" and ch["method"]["digest"] == "sha256:" + me.DISPUTE_CLASSIFIER_SHA256)
 
         # 5: rotate, issue run B under k2, both verify
         k2 = store.rotate()

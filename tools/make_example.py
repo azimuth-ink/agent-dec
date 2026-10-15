@@ -97,9 +97,22 @@ METHODS = {
 }
 
 
+# ---- configuration records of hosted methods (D13): entered beside the methods with profile `hosted` ----
+# The record is the companion repository's quote-dispute s3 classifier (polydiagram examples/assured/):
+# its sha256 is the method.digest a flow declaring the hosted step carries.
+CONFIGURATION_RECORDS = {
+    "dispute-classifier-1.2.0": {
+        "model": "dispute-reasons", "provider": "example-vendor", "version": "2026-09",
+        "template_digest": "sha256:7a1c0a0b4e3d5f6a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2"},
+}
+DISPUTE_CLASSIFIER_SHA256 = "24db113d0f7037ae997fd8f62675ec4c93db5dbab5217efc6deef8f0768a38d0"
+
+
 def write_methods(methods_dir: pathlib.Path) -> dict:
-    """Write every method artifact as RFC 8785 bytes; return the method
-    registry {digest: {profile, ref}} the authority's ND0 gate consults."""
+    """Write every method artifact (and every hosted method's configuration
+    record) as RFC 8785 bytes; return the method registry {digest: {profile,
+    ref}} the authority's gate consults (det-runtime-profile-1 for the
+    artifacts, hosted for the configuration records)."""
     methods_dir.mkdir(parents=True, exist_ok=True)
     registry = {}
     for name, doc in METHODS.items():
@@ -107,9 +120,16 @@ def write_methods(methods_dir: pathlib.Path) -> dict:
         (methods_dir / f"{name}.json").write_bytes(data)
         ref = "methods/" + name.rsplit("-", 1)[0]
         registry[sha(data)] = {"profile": "det-runtime-profile-1", "ref": ref}
+    for name, doc in CONFIGURATION_RECORDS.items():
+        data = jcs(doc)
+        (methods_dir / f"{name}.json").write_bytes(data)
+        registry[sha(data)] = {"profile": "hosted", "ref": "methods/" + name.rsplit("-", 1)[0]}
     got = sha((methods_dir / "limits-check-3.1.0.json").read_bytes())
     if got != "sha256:" + LIMITS_CHECK_SHA256:
         raise SystemExit(f"limits-check-3.1.0.json digest {got} != canonical {LIMITS_CHECK_SHA256}")
+    got = sha((methods_dir / "dispute-classifier-1.2.0.json").read_bytes())
+    if got != "sha256:" + DISPUTE_CLASSIFIER_SHA256:
+        raise SystemExit(f"dispute-classifier-1.2.0.json digest {got} != the companion flow's {DISPUTE_CLASSIFIER_SHA256}")
     return registry
 
 
@@ -219,6 +239,30 @@ def cargo_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> 
     w.step(run_id, "s3", "ND0", method_ref(methods_dir, "kg-to-lb-1.0.0"),
            {"kilograms": margin}, {"pounds": round(margin * 2.20462, 1)}, DET_ENV, REPLAY)
     w.close(run_id, "ops-agent/0.9.0")
+    return run_id
+
+
+def hosted_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> str:
+    """Run (D13) — examples/hosted/ — one ND1 step whose method is hosted: a
+    vendor-hosted classifier assigning one reason from a fixed set. The
+    certificate's method.digest is the sha256 of the configuration record
+    (examples/methods/dispute-classifier-1.2.0.json), its evidence is
+    configuration_record with replay none, and the verifier never attempts
+    replay: attested by configuration provenance. Unbound (no flow)."""
+    w = RunWriter(auth, out)
+    run_id = "r-" + secrets.token_hex(6)
+    record = method_ref(methods_dir, "dispute-classifier-1.2.0")
+    record["kind"] = "hosted"
+    reasons = ["pricing-error", "quantity-error", "duplicate", "other"]
+    w.step(run_id, "s1", "ND1", record,
+           {"quote_id": "q-8c21", "dispute_text": "The quantity on the quote is three; I ordered two."},
+           {"reason": "quantity-error"},
+           {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
+            "model": {"id": "dispute-reasons", "version": "2026-09", "params": {"temperature": 0}}},
+           {"type": "configuration_record",
+            "detail": {"replay": "none", "record_digest": record["digest"],
+                       "candidate_set_digest": sha(jcs(reasons))}})
+    w.close(run_id, "dispute-agent/0.3.0", outcome="review", termination="completed")
     return run_id
 
 
@@ -488,6 +532,7 @@ def main(argv=None):
         auth = Authority(store, registry, flow_registry=flows_dir)
         fb = out / "flow-bound"
         run_id = cargo_run(auth, out, methods_dir)
+        hosted_id = hosted_run(auth, out / "hosted", methods_dir)
         trace_id, certs, run, _ = flow_bound_run(auth, fb, methods_dir)
         negative_run(fb, fb / "negative", certs, run, provider)
         providers = {"step": provider, "completion": provider}
@@ -506,6 +551,7 @@ def main(argv=None):
     print(f"run 1: {out}: cargo-load-margin run {run_id}: 3 step certificates + run certificate (no flow binding)")
     print(f"run 2: {fb}: {FLOW_ID}@{FLOW_VERSION} run {trace_id} (run_id == trace_id): "
           f"6 step certificates + run certificate, all bound")
+    print(f"hosted (D13): {out / 'hosted'}: run {hosted_id}: one ND1 step, method.kind hosted, configuration_record evidence")
     print(f"negative: {fb / 'negative'}: s4 bound to flow.step s3, chain re-closed")
     for label, path, (tid, *_) in variants:
         print(f"variant {label}: {path}: run {tid}")

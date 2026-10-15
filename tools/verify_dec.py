@@ -56,7 +56,13 @@ Implements the verification procedure from the companion paper (§5):
   4.  Replay      — ND0 steps with disclosed inputs and a resolvable method
                     are re-executed in the bundled mini deterministic runtime
                     (calc.v0); output must match the disclosed output payload
-                    bit-for-bit AND its commitment.
+                    bit-for-bit AND its commitment. A step whose method.kind
+                    is hosted (revision 2026-10-11) is never replayed: its
+                    digest names a configuration record, validated against
+                    the disclosed record when one is in the methods
+                    directory; an ND1 hosted step carries evidence type
+                    configuration_record (replay: none) and is
+                    verified-attested.
   5.  Verdict     — per step {verified-replayed | verified-attested |
                     disclosed-mismatch | chain-broken | signature-invalid |
                     flow-binding-mismatch} (a document that fails the schema
@@ -970,7 +976,22 @@ def main(argv=None):
                 fail(p.name, "disclosed-mismatch", f"disclosed {label} do not match commitment")
 
         verdict = "verified-attested"
-        if klass == "ND0" and in_payload is not None:
+        hosted = c["method"].get("kind", "artifact") == "hosted"
+        hosted_txt = ""
+        if hosted:
+            # a hosted method is attested by configuration provenance and never replayed (spec/01 "Hosted
+            # set-bounded methods"): validate the configuration record's digest when the record is disclosed
+            if klass == "ND1" and c["evidence"]["type"] != "configuration_record":
+                fail(p.name, "structural-invalid",
+                     f"ND1 with method.kind hosted requires evidence.type configuration_record, not {c['evidence']['type']}")
+            record_file = methods_dir / (c["method"]["ref"].split("/")[-1] + f"-{c['method']['version']}.json")
+            if record_file.exists():
+                if sha(record_file.read_bytes()) != c["method"]["digest"]:
+                    fail(p.name, "disclosed-mismatch", "configuration record digest mismatch — the disclosed record is not the certified configuration")
+                hosted_txt = "  kind=hosted (configuration record digest validated; no replay)"
+            else:
+                hosted_txt = "  kind=hosted (configuration record not disclosed; no replay)"
+        if klass == "ND0" and in_payload is not None and not hosted:
             method_file = methods_dir / (c["method"]["ref"].split("/")[-1] + f"-{c['method']['version']}.json")
             if not method_file.exists():
                 fail(p.name, "disclosed-mismatch", f"ND0 method artifact not found for replay ({method_file.name})")
@@ -997,7 +1018,7 @@ def main(argv=None):
             f = c["subject"]["flow"]
             flow_txt = f"  flow={f['id']}@{f['version']}/{f['step']}"
         attempt_txt = f"  attempt={c['subject']['attempt_id']}" if "attempt_id" in c["subject"] else ""
-        print(f"  {verdict:<18} {sid}  class={klass}  method={c['method']['ref']}@{c['method']['version']}{flow_txt}{attempt_txt}")
+        print(f"  {verdict:<18} {sid}  class={klass}  method={c['method']['ref']}@{c['method']['version']}{flow_txt}{attempt_txt}{hosted_txt}")
     for p, c, k in evidence:
         if p.name in verdicts:
             continue

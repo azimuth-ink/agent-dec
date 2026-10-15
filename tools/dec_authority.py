@@ -23,6 +23,11 @@ Policy gate (spec/02 "Policy gate at issuance"):
       no nd_class is unconstrained by the declaration.
   2e. trace binding — trace_id is copied into subject.trace_id; run_id
       defaults to it unless the caller declared an explicit run id.
+  2j. hosted methods (revision 2026-10-11) — method.kind hosted: ND0 is
+      refused outright; ND1 only when the configuration-record digest is
+      entered in the method map with profile `hosted` and the evidence is
+      configuration_record with replay none (`hosted-method`); ND2/ND3
+      hosted generation is unconstrained by this gate.
   2i. completion and attempts (revision 2026-10-11) — complete_step() chains
       completion evidence (status completed | failed | unknown | reconciled)
       after an effect step's certificate; a certificate for attempt n+1 is
@@ -130,7 +135,7 @@ class PolicyError(Exception):
     machine-readable refusal reason (nd0-unregistered | model-missing |
     flow-not-found | method-digest | class-upgrade | schema | run-binding |
     outcome-undeclared | retry-without-reconciliation | attempts-exceeded |
-    completion-unmatched | completion-missing)."""
+    completion-unmatched | completion-missing | hosted-method)."""
 
     def __init__(self, reason: str, detail: str):
         super().__init__(f"{reason}: {detail}")
@@ -358,6 +363,21 @@ class Authority:
             klass = cert["subject"]["class"]
             if klass in ("ND1", "ND2", "ND3") and "model" not in cert["environment"]:
                 raise PolicyError("model-missing", f"{klass} requires environment.model")
+            hosted = cert["method"].get("kind", "artifact") == "hosted"
+            if hosted:                                                                      # 2j
+                if klass == "ND0":
+                    raise PolicyError("hosted-method", "ND0 refused for method.kind hosted: ND0 claims replay and a "
+                                      "hosted method is not replayable (declare ND1, or an artifact method)")
+                if klass == "ND1":
+                    entry = self.registry.get(cert["method"]["digest"])
+                    if not entry or entry.get("profile") != "hosted":
+                        raise PolicyError("hosted-method", "ND1 hosted refused: the configuration-record digest is not "
+                                          f"entered beside the registered methods with profile hosted "
+                                          f"({cert['method']['ref']}@{cert['method']['version']})")
+                    if cert["evidence"].get("type") != "configuration_record" \
+                            or (cert["evidence"].get("detail") or {}).get("replay") != "none":
+                        raise PolicyError("hosted-method", "ND1 hosted requires evidence.type configuration_record "
+                                          "with detail.replay 'none' (never a replay claim)")
             if klass == "ND0":
                 entry = self.registry.get(cert["method"]["digest"])
                 if not entry or not str(entry.get("profile", "")).startswith("det-runtime"):
