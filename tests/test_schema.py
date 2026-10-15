@@ -43,9 +43,9 @@ def test_field_shapes_per_spec_01():
     rf = d["runFlowBinding"]
     assert rf["required"] == ["id", "version"] and "step" not in rf["properties"] and rf["additionalProperties"] is False
     step_subject = d["stepCertificate"]["properties"]["subject"]
-    # revision 2026-10-11 (H4): + idempotency_key_commitment, attempt_id; the Wave 2 set is otherwise unchanged
+    # revision 2026-10-11 (H4, H3): + idempotency_key_commitment, attempt_id, task_grant_commitment; the Wave 2 set is otherwise unchanged
     assert set(step_subject["properties"]) == {"run_id", "step_id", "class", "flow", "trace_id",
-                                               "idempotency_key_commitment", "attempt_id"}
+                                               "idempotency_key_commitment", "attempt_id", "task_grant_commitment"}
     assert step_subject["required"] == ["run_id", "step_id", "class"]
     run_subject = d["runCertificate"]["properties"]["subject"]
     assert set(run_subject["properties"]) == {"run_id", "flow", "trace_id"}
@@ -54,7 +54,7 @@ def test_field_shapes_per_spec_01():
     assert set(entry["properties"]) == {"step_id", "class", "cert_digest", "flow_step", "via", "completion"}
     assert "nd_class" not in entry["properties"]
     manifest = d["runCertificate"]["properties"]["manifest"]
-    assert set(manifest["properties"]) == {"agent_version", "steps", "outcome", "termination", "terminated_at"}
+    assert set(manifest["properties"]) == {"agent_version", "steps", "outcome", "termination", "terminated_at", "children"}
     assert manifest["required"] == ["agent_version", "steps"]
 
 

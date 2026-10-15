@@ -171,13 +171,19 @@ class RunWriter:
     completion-<stem>[.<status>].dec.json, run.dec.json; disclosure/<stem>-
     inputs.json and -outputs.json; approvals/<digest>.json (H2)."""
 
-    def __init__(self, auth: Authority, out: pathlib.Path):
+    def __init__(self, auth: Authority, out: pathlib.Path, task_grant=None):
         self.auth, self.out = auth, out
         self.disclose = out / "disclosure"
         self.disclose.mkdir(parents=True, exist_ok=True)
         self.certs = []          # step certificates, in chain order
         self.members = []        # every chain member (step certificates and evidence), with its file name
         self._intended = {}      # (step_id, attempt) -> (inputs commitment, salt) fixed by an authorization
+        self.task_grant = task_grant   # H3: the run's task_grant_commitment, carried by every member issued here
+
+    def _grant(self, kw: dict) -> dict:
+        if self.task_grant is not None and "task_grant" not in kw:
+            kw["task_grant"] = self.task_grant
+        return kw
 
     def _write(self, member: dict, path: pathlib.Path):
         dump(path, member)
@@ -196,6 +202,8 @@ class RunWriter:
         key, committing to the intended action (the step's input payload);
         written beside the chain as approvals/<digest hex>.json, where
         decision.approval_ref will point."""
+        if subject is not None and self.task_grant is not None:
+            subject = {**subject, "task_grant_commitment": self.task_grant}
         doc = sign_approval(approver, approver_id, self.intend(step_id, in_payload, attempt), not_before, not_after, subject)
         (self.out / "approvals").mkdir(exist_ok=True)
         dump(self.out / "approvals" / f"{cert_digest(doc).split(':', 1)[1]}.json", doc)
@@ -213,7 +221,7 @@ class RunWriter:
         in_c = self.intend(sid, in_payload, attempt)
         rec = self.auth.authorize_step(run_id, step_id, decision=decision,
                                        policy_version=policy_version or POLICY_VERSION, intended_inputs=in_c,
-                                       attempt=attempt, **kw)
+                                       attempt=attempt, **self._grant(kw))
         self._write(rec, unique(self.out / f"authorization-{step_stem(sid, attempt)}.dec.json", decision,
                                 str(rec["chain"]["position"])))
         return rec
@@ -230,7 +238,7 @@ class RunWriter:
             in_c, in_salt = salted_commitment(in_payload)
         out_c, out_salt = salted_commitment(out_payload)
         cert = self.auth.issue_step(run_id, step_id, klass, method, in_c, out_c, environment, evidence,
-                                    flow=flow, trace_id=trace_id, **kw)
+                                    flow=flow, trace_id=trace_id, **self._grant(kw))
         stem = step_stem(cert["subject"]["step_id"], cert["subject"].get("attempt_id"))
         dump(self.disclose / f"{stem}-inputs.json", {"payload": in_payload, "salt": in_salt})
         dump(self.disclose / f"{stem}-outputs.json", {"payload": out_payload, "salt": out_salt})
@@ -258,7 +266,7 @@ class RunWriter:
         out_c, _ = salted_commitment(out_payload)
         ext_c = salted_commitment(external_ref)[0]["commitment"] if external_ref is not None else None
         member = self.auth.complete_step(run_id, step_id, status=status, outputs_commitment=out_c,
-                                         external_ref=ext_c, **kw)
+                                         external_ref=ext_c, **self._grant(kw))
         stem = step_stem(member["subject"]["step_id"], member["subject"].get("attempt_id"))
         self._write(member, unique(self.out / f"completion-{stem}.dec.json", status, str(member["chain"]["position"])))
         return member
@@ -341,6 +349,16 @@ S5_INPUTS = {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "dec
              "template": "quote-document.v1"}
 S6_INPUTS = {"customer_ref": "cust-4471", "document_id": "doc-8c21"}
 S6_OUTPUTS = {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}}
+
+
+def task_grant(trace_id: str, task: str = "quote") -> str:
+    """The digest of the task grant {task_id, scope, expiry} a run executes
+    under (H3). `scope` is itself a digest of the grant's resource and action
+    constraints; the verifier sees only this digest and never the contents."""
+    grant = {"task_id": f"task-{task}-{trace_id[:12]}",
+             "scope": sha(f"scope:{FLOW_ID}:{task}".encode()),
+             "expiry": "2026-12-31T23:59:59Z"}
+    return sha(jcs(grant))
 
 
 def idempotency_key(trace_id: str, step: str) -> str:
@@ -429,8 +447,8 @@ def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path
     declared flow and to a trace id; s5 with the claims manifest (H5), s6 as
     the effect-step triple (H1, H4); the manifest records outcome allow,
     termination completed and via primary on every entry (D11)."""
-    w = RunWriter(auth, out)
     trace_id = secrets.token_hex(16)
+    w = RunWriter(auth, out, task_grant=task_grant(trace_id))
     common_steps(w, trace_id, methods_dir)
     s6_effect(w, trace_id, methods_dir, expiry=ten_minutes_from_now())
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
@@ -448,8 +466,8 @@ def degraded_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) 
     the rendered document. The s5 attestation records the failed render; s6
     is reached via on_fail and the manifest says so; outcome allow,
     termination completed. Convergent by declaration (binding B9)."""
-    w = RunWriter(auth, out)
     trace_id = secrets.token_hex(16)
+    w = RunWriter(auth, out, task_grant=task_grant(trace_id))
     common_steps(w, trace_id, methods_dir, claims=False, s5_fails=True)
     s6_effect(w, trace_id, methods_dir, inputs={"customer_ref": "cust-4471", "document_id": "none"})
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={"s6": "on_fail"})
@@ -462,8 +480,8 @@ def reconciled_variant(auth: Authority, out: pathlib.Path, methods_dir: pathlib.
     failed), the external system is queried by the same idempotency key and
     a `reconciled` completion records its answer (the message was sent), and
     attempt 2 never runs. Outcome allow, termination completed."""
-    w = RunWriter(auth, out)
     trace_id = secrets.token_hex(16)
+    w = RunWriter(auth, out, task_grant=task_grant(trace_id))
     common_steps(w, trace_id, methods_dir)
     s6_effect(w, trace_id, methods_dir, completions=("unknown", "reconciled"))
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
@@ -487,8 +505,8 @@ def approval_variant(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Pa
     record references it by digest (approval_ref) and the attestation sits
     beside the chain under approvals/. The approval is an input to the
     decision, never a substitute for it."""
-    w = RunWriter(auth, out)
     trace_id = secrets.token_hex(16)
+    w = RunWriter(auth, out, task_grant=task_grant(trace_id))
     common_steps(w, trace_id, methods_dir)
     nb, na = approval_window()
     appr = w.approve("s6", S6_INPUTS, approver, APPROVER_ID, not_before=nb, not_after=na,
@@ -564,6 +582,46 @@ def negative_payload(auth: Authority, base, out: pathlib.Path, providers: dict, 
     return trace_id, w.certs, run, w
 
 
+def cancelled_pair(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path, *, child_late=False) -> tuple:
+    """Variant (H3) — cancelled/parent/ and cancelled/child/ — the parent run
+    (s1-s3; s3 spawned a child run and records its run id and grant
+    commitment in children[]) was cancelled: termination cancelled with
+    terminated_at, no outcome, s4-s6 never ran. The child (its own chain
+    under its own grant, unbound) was cancelled too, within
+    cancel_propagation_s. With --runs-dir the verifier checks the child
+    (binding B14). `child_late` builds the negative: the child's run
+    certificate says completed, issued 120 s after the parent's cancellation
+    (re-signed around the gate with that issued_at), so the verifier must
+    report exactly `cancellation-not-propagated` and nothing else."""
+    trace_id = secrets.token_hex(16)
+    child_id = secrets.token_hex(16)
+    child_grant = task_grant(child_id, "lookup")
+    parent = RunWriter(auth, out / "parent", task_grant=task_grant(trace_id))
+    common_prefix = [("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}}),
+                     ("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})]
+    for step, name, i, o in common_prefix:
+        parent.step(None, None, "ND0", method_ref(methods_dir, name), i, o, DET_ENV, REPLAY, flow=fl(step), trace_id=trace_id)
+    parent.step(None, None, "ND0", method_ref(methods_dir, "rate-card-price-1.0.0"),
+                {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)}, DET_ENV, REPLAY,
+                flow=fl("s3"), trace_id=trace_id, children=[{"run_id": child_id, "task_grant_commitment": child_grant}])
+    # the child: a price-lookup agent dispatched by s3, unbound, one step, then cancelled with its parent
+    child = RunWriter(auth, out / "child", task_grant=child_grant)
+    child.step(child_id, "s1", "ND0", method_ref(methods_dir, "rate-card-price-1.0.0"),
+               {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)}, DET_ENV, REPLAY, trace_id=child_id)
+    parent_run = parent.close(trace_id, "quote-agent/1.0.0", termination="cancelled")
+    if not child_late:
+        child.close(child_id, "lookup-agent/0.2.0", termination="cancelled")
+    else:
+        child_run = child.close(child_id, "lookup-agent/0.2.0", termination="completed")
+        from datetime import datetime, timedelta, timezone
+        late = (datetime.now(timezone.utc) + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        child_run["issued_at"] = late                                 # closed 120 s after the parent's cancellation
+        child_run["manifest"]["terminated_at"] = late
+        resign(child_run, auth.store.provider())                      # around the gate: the clock is not the authority's
+        dump(out / "child" / "run.dec.json", child_run)
+    return trace_id, parent.certs, parent_run, parent
+
+
 def negative_claim(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
     """Negative (H5) — negative/claim-commitment-mismatch/ — the s5 claims
     manifest carries a wrong commitment on its value claim (a `/decision` the
@@ -572,8 +630,8 @@ def negative_claim(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path
     any other; the verifier must report exactly `claim-commitment-mismatch`
     and nothing else. Its own disclosure directory carries the s4 field salt
     so the path-level claim is checked, not left unchecked."""
-    w = RunWriter(auth, out)
     trace_id = secrets.token_hex(16)
+    w = RunWriter(auth, out, task_grant=task_grant(trace_id))
     common_steps(w, trace_id, methods_dir, wrong_claim=salted_commitment("refer")[0]["commitment"])
     s6_effect(w, trace_id, methods_dir)
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
@@ -601,7 +659,7 @@ class Forge:
         self.auth, self.base, self.out, self.providers = auth, base, out, providers
         out.mkdir(parents=True, exist_ok=True)
         shutil.copytree(base.disclose, out / "disclosure", dirs_exist_ok=True)
-        self.w = RunWriter(auth, out)
+        self.w = RunWriter(auth, out, task_grant=base.task_grant)
 
     def keep(self, upto_name: str) -> RunWriter:
         """Copy the base chain up to and including the member file `upto_name`."""
@@ -617,6 +675,8 @@ class Forge:
     def _sync(self):
         members = [m for _, m in self.w.members]
         self.auth._chains[self.run_id] = (len(members) + 1, cert_digest(members[-1]) if members else "genesis", members)
+        if self.w.task_grant is not None:
+            self.auth._grants[self.run_id] = self.w.task_grant
 
     @property
     def run_id(self) -> str:
@@ -752,6 +812,7 @@ def main(argv=None):
         variants.append(("H4 s6-reconciled", fb / "variants" / "s6-reconciled", rec))
         variants.append(("H2 s6-approval", fb / "variants" / "s6-approval",
                          approval_variant(auth, fb / "variants" / "s6-approval", methods_dir, approver)))
+        variants.append(("H3 cancelled parent/child", fb / "cancelled", cancelled_pair(auth, fb / "cancelled", methods_dir)))
         negatives = [("H4 retry-without-reconciliation", fb / "negative" / "retry-without-reconciliation",
                       negative_retry(auth, rec[3], fb / "negative" / "retry-without-reconciliation", providers, methods_dir)),
                      ("H5 claim-commitment-mismatch", fb / "negative" / "claim-commitment-mismatch",
@@ -761,7 +822,9 @@ def main(argv=None):
                      ("H2 sod-violation", fb / "negative" / "sod-violation",
                       negative_sod(auth, fb_writer, fb / "negative" / "sod-violation", providers, methods_dir)),
                      ("H2 approval-payload-mismatch", fb / "negative" / "approval-payload-mismatch",
-                      negative_payload(auth, fb_writer, fb / "negative" / "approval-payload-mismatch", providers, methods_dir, approver))]
+                      negative_payload(auth, fb_writer, fb / "negative" / "approval-payload-mismatch", providers, methods_dir, approver)),
+                     ("H3 cancellation-not-propagated", fb / "negative" / "cancellation-not-propagated",
+                      cancelled_pair(auth, fb / "negative" / "cancellation-not-propagated", methods_dir, child_late=True))]
         # the trust bundle verifiers need: keys[] (step certificates, completions, run certificates) and
         # policy_authorities[] (authorization evidence); written last, after every key exists
         dump(out / "trust-bundle.json", store.trust_bundle())

@@ -43,6 +43,13 @@ Policy gate (spec/02 "Policy gate at issuance"):
       holds no method_correctness attestations, so that inequality is
       unchecked. AuthorityStore.register_approver() records the public half
       of an approver's own key for the bundle's approvers[].
+  2h. grants and children (revision 2026-10-11) — task_grant is copied into
+      subject.task_grant_commitment on step certificates, authorization and
+      completion evidence; a value that differs from the run's (the first
+      seen) — or a missing one once the run has one — is refused (`grant`,
+      binding B13); children[] is copied from the request and aggregated
+      into manifest.children[] at closure. Scope containment is the grant
+      issuer's check, never this authority's.
   2k. claims (revision 2026-10-11) — claims[] is copied verbatim after schema
       validation; reference integrity is the verifier's step 1c.
   2j. hosted methods (revision 2026-10-11) — method.kind hosted: ND0 is
@@ -162,7 +169,7 @@ class PolicyError(Exception):
     outcome-undeclared | retry-without-reconciliation | attempts-exceeded |
     completion-unmatched | completion-missing | hosted-method |
     effect-without-authorization | sod-violation | approval-payload-mismatch |
-    authorization-expired)."""
+    authorization-expired | grant)."""
 
     def __init__(self, reason: str, detail: str):
         super().__init__(f"{reason}: {detail}")
@@ -495,6 +502,7 @@ class Authority:
         self._policy_provider, self._policy_issuer_id = policy_provider, policy_issuer_id
         # run_id -> (next position, prev digest, [signed chain members of every kind])
         self._chains: dict = {}
+        self._grants: dict = {}          # run_id -> task_grant_commitment (the first one seen; B13)
 
     def _policy(self):
         prov = self._policy_provider or self.store.policy_provider()
@@ -585,6 +593,24 @@ class Authority:
         cert["signature"] = {"alg": "Ed25519", "value": base64.b64encode(sig).decode()}
         return cert
 
+    # -- policy gate: grants and children (spec/02 item 2h) --
+    def _gate_grant(self, run_id, subject: dict, task_grant):
+        """Copy task_grant_commitment into the subject; the run's grant is the
+        first one seen; a differing (or, once the run has one, missing) value
+        is refused with reason `grant` (binding B13). The authority never
+        sees grant contents and does not check scope containment."""
+        current = self._grants.get(run_id)
+        if task_grant is not None:
+            subject["task_grant_commitment"] = task_grant
+            if current is None:
+                self._grants[run_id] = task_grant
+            elif task_grant != current:
+                raise PolicyError("grant", f"task_grant_commitment {task_grant[:19]}… differs from the run's "
+                                  f"{current[:19]}… (binding B13: one grant per run)")
+        elif current is not None:
+            raise PolicyError("grant", f"the run executes under grant {current[:19]}… but this request carries none "
+                              "(binding B13: every step certificate and authorization evidence carries it)")
+
     # -- policy gate: effect steps need authorization (spec/02 item 2f) --
     def _gate_authorization(self, run_id, subject: dict, inputs_commitment: dict):
         sid, key, attempt = self._ident({"subject": subject})
@@ -657,7 +683,8 @@ class Authority:
     def issue_step(self, run_id, step_id, klass, method, inputs_commitment,
                    outputs_commitment, environment, evidence, *,
                    flow=None, trace_id=None, reason=None,
-                   effect=None, idempotency_key=None, attempt=None, claims=None) -> dict:
+                   effect=None, idempotency_key=None, attempt=None, claims=None,
+                   task_grant=None, children=None) -> dict:
         """`flow={id, version, step}` and `trace_id` are the v0.2 optional
         bindings. With `flow`, `step_id` may be None (set from flow.step) and
         must otherwise equal it. With `trace_id`, `run_id` may be None (then
@@ -670,7 +697,11 @@ class Authority:
         attempt n's completion is failed | reconciled, and an attempt beyond
         the declared attempts.max. `claims` (the claims manifest, a list) is
         copied verbatim after schema validation (gate 2k): reference
-        integrity is the verifier's check, by design."""
+        integrity is the verifier's check, by design. `task_grant` (a
+        digest) is copied into subject.task_grant_commitment and must agree
+        across the run (gate 2h, reason `grant`); `children` ([{run_id,
+        task_grant_commitment}]) names the child runs this step spawned and
+        is aggregated into the manifest at closure."""
         if trace_id is not None and run_id is None:
             run_id = trace_id                                                      # 2e
         if run_id is None:
@@ -684,6 +715,7 @@ class Authority:
                 subject["flow"] = {"id": flow["id"], "version": str(flow["version"]), "step": flow["step"]}
             if trace_id is not None:
                 subject["trace_id"] = trace_id                                                     # 2e
+            self._gate_grant(run_id, subject, task_grant)                                          # 2h
             is_effect, attempts_max = self._effect_subject(subject, effect, idempotency_key, attempt, declared)
             if is_effect:
                 self._gate_authorization(run_id, subject, inputs_commitment)                       # 2f
@@ -699,6 +731,8 @@ class Authority:
             }
             if claims is not None:
                 cert["claims"] = copy.deepcopy(list(claims))                                        # 2k
+            if children is not None:
+                cert["children"] = copy.deepcopy(list(children))                                   # 2h
             self._sign(cert)                                                                       # 2, schema
         except PolicyError as e:
             self.store.log("refused", run_id=run_id, step_id=subject["step_id"], reason=e.reason,
@@ -712,6 +746,8 @@ class Authority:
             rec["declaration"] = declaration
         if "idempotency_key_commitment" in subject:
             rec["attempt_id"] = subject["attempt_id"]
+        if children:
+            rec["children"] = [c["run_id"] for c in children]
         self.store.log("issued", **rec)
         if downgrade is not None:
             downgrade["reason"] = reason or "issued class is less deterministic than declared"
@@ -762,7 +798,7 @@ class Authority:
 
     def authorize_step(self, run_id, step_id, *, decision, policy_version, intended_inputs, decision_id=None,
                        as_of=None, reason=None, limits=None, expiry=None, approval=None,
-                       flow=None, trace_id=None, idempotency_key=None, attempt=None) -> dict:
+                       flow=None, trace_id=None, idempotency_key=None, attempt=None, task_grant=None) -> dict:
         """Chain authorization evidence (kind: authorization) — the
         policy-decision record — before an effect step. The record is
         assembled here (chain fields computed by this authority, as for every
@@ -788,6 +824,7 @@ class Authority:
                 raise PolicyError("schema", "step_id is required (or pass flow)")
             if trace_id is not None:
                 subject["trace_id"] = trace_id
+            self._gate_grant(run_id, subject, task_grant)                                          # 2h
             self._effect_subject(subject, True, idempotency_key, attempt, None)
             record = {"decision_id": decision_id or ("d-" + secrets.token_hex(6)), "decision": decision,
                       "policy_version": policy_version, "as_of": as_of or now_iso()}
@@ -816,7 +853,7 @@ class Authority:
         return member
 
     def complete_step(self, run_id, step_id, *, status, outputs_commitment, external_ref=None,
-                      flow=None, trace_id=None, idempotency_key=None, attempt=None) -> dict:
+                      flow=None, trace_id=None, idempotency_key=None, attempt=None, task_grant=None) -> dict:
         """Issue completion evidence (kind: completion) after an effect step,
         from the hosting component's report (`status` completed | failed |
         unknown) or, on a later query by the same idempotency key, the
@@ -838,6 +875,8 @@ class Authority:
                 raise PolicyError("schema", "step_id is required (or pass flow)")
             if trace_id is not None:
                 subject["trace_id"] = trace_id
+            if task_grant is not None or run_id in self._grants:
+                self._gate_grant(run_id, subject, task_grant)                                      # 2h
             self._effect_subject(subject, True, idempotency_key, attempt, None)
             if status not in COMPLETION_STATUSES:
                 raise PolicyError("schema", f"completion status must be one of {COMPLETION_STATUSES}, not {status!r}")
@@ -913,6 +952,9 @@ class Authority:
             bad = {k: v for k, v in via.items() if v not in ("primary", "on_fail")}
             if bad:
                 raise PolicyError("schema", f"via must map step ids to primary | on_fail: {bad}")
+        children = [ch for c in certs for ch in c.get("children", [])]            # 2h: aggregated from the spawning steps
+        if children:
+            manifest["children"] = children
         completions = [m for m in members if m.get("kind") == "completion"]
         steps = []
         for c in certs:
@@ -950,6 +992,8 @@ class Authority:
         sig = prov.sign(jcs({k: v for k, v in run.items() if k != "signature"}))
         run["signature"] = {"alg": "Ed25519", "value": base64.b64encode(sig).decode()}
         closure = {k: manifest[k] for k in ("outcome", "termination", "terminated_at") if k in manifest}
+        if children:
+            closure["children"] = [ch["run_id"] for ch in children]
         self.store.log("run-closed", run_id=run_id, steps=len(steps), head=head,
                        **({"flow": subject["flow"]} if "flow" in subject else {}), **closure)
         return run

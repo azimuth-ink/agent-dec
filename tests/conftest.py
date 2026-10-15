@@ -120,6 +120,10 @@ class Minter:
         (d / "disclosure").mkdir(parents=True, exist_ok=True)
         return d
 
+    def runs_dir(self, name):
+        """A directory for a parent/child pair: <name>/parent, <name>/child."""
+        return self.run_dir(f"{name}/parent"), self.run_dir(f"{name}/child"), self.tmp / name
+
     def step(self, d, run_id, step_id, klass, m, inputs, outputs, env=DET_ENV, ev=REPLAY, intended=None, **kw):
         """`intended`: the (commitment, salt) an authorization committed to,
         reused as the step's inputs commitment."""

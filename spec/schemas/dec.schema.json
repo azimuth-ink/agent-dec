@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://azimuth.ink/schemas/dec/v0.2/dec.schema.json",
   "title": "Deterministic Execution Certificate v0.2",
-  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading); artifact kind completion (completion evidence after an effect step; status completed | failed | unknown | reconciled), subject.idempotency_key_commitment and subject.attempt_id on step certificates, manifest.steps[].completion {status: none, reason} (bindings B10, B17); method.kind artifact | hosted (default artifact) with evidence type configuration_record (replay none; hosted is never ND0); claims[] on step certificates and attestations (the claims manifest; binding B8, verifier step 1c); artifact kind authorization (the policy-decision record issued before an effect step, signed by a policy_authorities[] key; bindings B10, B16); attestation type human_approval (kind attestation, signed by an approvers[] key, referenced by decision.approval_ref; bindings B11, B15). A document validates as exactly one of stepCertificate | runCertificate | authorizationEvidence | completionEvidence | humanApproval. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
+  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading); artifact kind completion (completion evidence after an effect step; status completed | failed | unknown | reconciled), subject.idempotency_key_commitment and subject.attempt_id on step certificates, manifest.steps[].completion {status: none, reason} (bindings B10, B17); method.kind artifact | hosted (default artifact) with evidence type configuration_record (replay none; hosted is never ND0); claims[] on step certificates and attestations (the claims manifest; binding B8, verifier step 1c); artifact kind authorization (the policy-decision record issued before an effect step, signed by a policy_authorities[] key; bindings B10, B16); attestation type human_approval (kind attestation, signed by an approvers[] key, referenced by decision.approval_ref; bindings B11, B15); subject.task_grant_commitment on step certificates and evidence, children[] on a spawning step certificate and on the run manifest (bindings B13, B14). A document validates as exactly one of stepCertificate | runCertificate | authorizationEvidence | completionEvidence | humanApproval. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
   "oneOf": [
     { "$ref": "#/$defs/stepCertificate" },
     { "$ref": "#/$defs/runCertificate" },
@@ -115,6 +115,15 @@
       },
       "description": "One entry of a claims manifest (revision 2026-10-11, paper §4.5): a pointer into the chain with a digest. Checking it establishes linkage to earlier evidence, not the truth of what is claimed."
     },
+    "childRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "task_grant_commitment"],
+      "properties": {
+        "run_id": { "$ref": "#/$defs/runId", "description": "The child run's id (its own chain, closed by its own run certificate, verified on its own)." },
+        "task_grant_commitment": { "$ref": "#/$defs/sha256", "description": "Digest of the child's own task grant (binding B13). Scope containment is the grant issuer's check, not the verifier's." }
+      }
+    },
     "chainLink": {
       "type": "object",
       "additionalProperties": false,
@@ -152,10 +161,16 @@
             "class": { "$ref": "#/$defs/ndClass" },
             "flow": { "$ref": "#/$defs/stepFlowBinding" },
             "trace_id": { "$ref": "#/$defs/traceId" },
+            "task_grant_commitment": { "$ref": "#/$defs/sha256", "description": "Revision 2026-10-11: digest of the task grant {task_id, scope, expiry} the run executes under (scope is itself a digest); the same value on every step certificate and authorization evidence of the run (binding B13). The verifier sees only the digest." },
             "idempotency_key_commitment": { "$ref": "#/$defs/sha256", "description": "Effect steps (revision 2026-10-11): salted-jcs-sha256 commitment to the idempotency key under which the external system deduplicates the action; the same value on the step's authorization and completion evidence (binding B10)." },
             "attempt_id": { "type": "integer", "minimum": 1, "description": "Effect steps: the attempt counter under that key, starting at 1; present iff idempotency_key_commitment is." }
           },
           "dependentRequired": { "attempt_id": ["idempotency_key_commitment"], "idempotency_key_commitment": ["attempt_id"] }
+        },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/childRef" },
+          "description": "Revision 2026-10-11: the child runs this step spawned, each with its own grant; the run manifest aggregates them as manifest.children[] (binding B13; cancellation propagation is binding B14)."
         },
         "method": {
           "type": "object",
@@ -231,11 +246,11 @@
           "if": { "properties": { "dec_version": { "const": "0.1" } }, "required": ["dec_version"] },
           "then": {
             "properties": {
-              "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] }, { "required": ["idempotency_key_commitment"] }, { "required": ["attempt_id"] } ] } },
+              "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] }, { "required": ["idempotency_key_commitment"] }, { "required": ["attempt_id"] }, { "required": ["task_grant_commitment"] } ] } },
               "method": { "not": { "required": ["kind"] } },
               "evidence": { "properties": { "type": { "not": { "const": "configuration_record" } } } }
             },
-            "not": { "required": ["claims"] }
+            "not": { "anyOf": [ { "required": ["claims"] }, { "required": ["children"] } ] }
           }
         },
         {
@@ -257,6 +272,7 @@
         "step_id": { "$ref": "#/$defs/stepId", "description": "The effect step this evidence is about." },
         "flow": { "$ref": "#/$defs/stepFlowBinding" },
         "trace_id": { "$ref": "#/$defs/traceId" },
+        "task_grant_commitment": { "$ref": "#/$defs/sha256", "description": "Equals the run's (binding B13)." },
         "idempotency_key_commitment": { "$ref": "#/$defs/sha256", "description": "Equals the effect step certificate's (binding B10)." },
         "attempt_id": { "type": "integer", "minimum": 1, "description": "Equals the effect step certificate's (binding B10); present iff idempotency_key_commitment is." }
       },
@@ -375,6 +391,11 @@
             "outcome": { "$ref": "#/$defs/outcomeName", "description": "The run's declared terminal outcome (revision 2026-10-11); when the run is flow-bound it is one of the flow's declared outcomes (binding B9, verifier conformance reading)." },
             "termination": { "$ref": "#/$defs/termination" },
             "terminated_at": { "$ref": "#/$defs/rfc3339", "description": "The instant at which the run's termination state was reached, written at closure beside termination. When absent the run certificate's issued_at stands in — in particular as the parent's cancellation instant for binding B14." },
+            "children": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/childRef" },
+              "description": "Every child run spawned by a step of this run, aggregated from the spawning step certificates' children[] (revision 2026-10-11). With termination cancelled, binding B14 reads each child's run certificate (verifier --runs-dir)."
+            },
             "steps": {
               "type": "array",
               "minItems": 1,
@@ -431,7 +452,7 @@
         "properties": {
           "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] } ] } },
           "manifest": {
-            "not": { "anyOf": [ { "required": ["outcome"] }, { "required": ["termination"] }, { "required": ["terminated_at"] } ] },
+            "not": { "anyOf": [ { "required": ["outcome"] }, { "required": ["termination"] }, { "required": ["terminated_at"] }, { "required": ["children"] } ] },
             "properties": { "steps": { "items": { "not": { "anyOf": [ { "required": ["flow_step"] }, { "required": ["via"] }, { "required": ["completion"] } ] } } } }
           }
         }

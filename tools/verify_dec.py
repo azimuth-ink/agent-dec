@@ -60,6 +60,18 @@ Implements the verification procedure from the companion paper (§5):
             lies within its validity window, else `authorization-expired`;
             UNCHECKED without an approvals directory; the method_correctness
             inequality is UNCHECKED (no such attestations are inputs).
+        (c) grants and children: every step certificate and authorization
+            evidence of the run carries one task_grant_commitment (B13),
+            else the verdict flow-binding-mismatch with reason `grant`; a
+            parent with termination cancelled and manifest children[] —
+            with --runs-dir and the declaration's cancel_propagation_s —
+            has every child's run certificate (verified) with termination
+            cancelled | completed and issued_at no later than the parent's
+            cancellation instant (manifest terminated_at, else the run
+            certificate's issued_at) plus the window, else finding
+            `cancellation-not-propagated` (B14; the reading is then
+            divergent); UNCHECKED without the directory or the declaration.
+            Scope containment is NOT verified (the grant issuer's job).
         (d) completion and attempts: a kind: completion member follows the
             certificate with the same key and attempt, or the manifest entry
             records completion: {status: none, reason} (B10) — neither is the
@@ -194,6 +206,23 @@ def parse_ts(ts: str) -> datetime:
         frac, tz = rest[:n], rest[n:]
         t = f"{head}.{frac[:6].ljust(6, '0')}{tz}"
     return datetime.fromisoformat(t)
+
+
+def load_runs_dir(directory) -> dict:
+    """{run_id: (path, run certificate)} for every run.dec.json under
+    `directory` (one subdirectory per run_id, or any layout)."""
+    root = pathlib.Path(directory)
+    if not root.is_dir():
+        raise SystemExit(f"--runs-dir is not a directory: {root}")
+    index = {}
+    for fp in sorted(root.rglob("run.dec.json")):
+        try:
+            doc = json.loads(fp.read_text())
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(doc, dict) and doc.get("kind") == "run" and isinstance(doc.get("subject"), dict):
+            index.setdefault(doc["subject"].get("run_id"), (fp, doc))
+    return index
 
 
 def member_kind(doc) -> str | None:
@@ -793,12 +822,15 @@ def main(argv=None):
     ap.add_argument("--disclosure", help="directory of <step>-inputs.json / <step>-outputs.json (attempt n > 1: <step>.attempt-<n>-…); an outputs file's optional fields {<pointer>: <salt>} lets path-level claims be checked (default: <dir>/disclosure)")
     ap.add_argument("--methods", help="directory of method artifacts for ND0 replay (default: <dir>/methods, else examples/methods)")
     ap.add_argument("--approvals", help="directory of human_approval attestations named <sha256 hex>.json, as decision.approval_ref names them (default: <dir>/approvals); absent: approval checks UNCHECKED")
+    ap.add_argument("--runs-dir", metavar="DIR",
+                    help="directory holding child runs for the cancellation-propagation check (B14): <DIR>/<run_id>/run.dec.json, or any run.dec.json below it indexed by subject.run_id; absent: UNCHECKED")
     ap.add_argument("--require-convergent", action="store_true",
                     help="exit 2 when the conformance reading is not convergent (evidence verdict unchanged)")
     args = ap.parse_args(argv)
     ex = pathlib.Path(args.dir)
     disclose = pathlib.Path(args.disclosure) if args.disclosure else ex / "disclosure"
     approvals_dir = pathlib.Path(args.approvals) if args.approvals else ex / "approvals"
+    runs = load_runs_dir(args.runs_dir) if args.runs_dir else None
     if args.methods:
         methods_dir = pathlib.Path(args.methods)
     else:
@@ -959,6 +991,11 @@ def main(argv=None):
             if c["subject"]["run_id"] != run["subject"]["run_id"]:
                 fail(p.name, "chain-broken",
                      f"subject.run_id '{c['subject']['run_id']}' != run certificate run_id '{run['subject']['run_id']}'")
+        spawned = [ch for p, c in steps for ch in c.get("children", [])]
+        if spawned != (run["manifest"].get("children") or []):
+            fail("run.dec.json", "chain-broken",
+                 f"manifest children[] ({len(run['manifest'].get('children') or [])}) does not aggregate the spawning step "
+                 f"certificates' children[] ({len(spawned)})")
 
     # ---- 1b. flow binding ----
     bound = [(p, c) for p, c in steps if "flow" in c["subject"]]
@@ -1199,6 +1236,73 @@ def main(argv=None):
     effect_summary = "no effect step in this run (step 1d not applicable)"
     authorizations = [(p, c) for p, c, k in members if k == "authorization"]
     max_age = (flow_doc.get("spec") or {}).get("max_decision_age_s") if flow_doc is not None else None
+    # (c) grants and children (bindings B13, B14) — independent of effect steps
+    grant_parts = []
+    carriers = [(p, c) for p, c, k in members if k in ("step", "authorization")]
+    grants = [c["subject"]["task_grant_commitment"] for p, c in carriers if "task_grant_commitment" in c["subject"]]
+    if grants:
+        run_grant = grants[0]                                           # the first in chain order is the run's
+        for p, c, k in members:
+            g = c["subject"].get("task_grant_commitment")
+            if k in ("step", "authorization") and g is None:
+                fail(p.name, "flow-binding-mismatch", f"(grant) the run executes under task grant {run_grant[:19]}… but this "
+                     f"{'certificate' if k == 'step' else 'authorization evidence'} carries no task_grant_commitment (binding B13)")
+            elif g is not None and g != run_grant:
+                fail(p.name, "flow-binding-mismatch", f"(grant) task_grant_commitment {g[:19]}… != the run's {run_grant[:19]}… "
+                     "(binding B13: one grant per run)")
+        grant_parts.append(f"(c) grant agreement (B13) checked on {len(carriers)} member(s)")
+    else:
+        grant_parts.append("(c) grants: no task_grant_commitment on any member")
+    children_ok = None
+    children = (run["manifest"].get("children") or []) if run is not None else []
+    cancelled = run is not None and run["manifest"].get("termination") == "cancelled"
+    cancel_s = (flow_doc.get("spec") or {}).get("cancel_propagation_s") if flow_doc is not None else None
+    if cancelled and children:
+        if runs is None:
+            grant_parts.append(f"(c) children: {len(children)} child run(s) of a cancelled parent; cancellation propagation (B14) "
+                               "UNCHECKED (no --runs-dir)")
+        elif not isinstance(cancel_s, (int, float)):
+            grant_parts.append(f"(c) children: {len(children)} child run(s) of a cancelled parent; cancellation propagation (B14) "
+                               "UNCHECKED (no declaration of cancel_propagation_s)")
+        else:
+            t0_text = run["manifest"].get("terminated_at") or run["issued_at"]
+            t0 = parse_ts(t0_text)
+            deadline = t0 + timedelta(seconds=cancel_s)
+            children_ok = True
+            for ch in children:
+                hit = runs.get(ch["run_id"])
+                if hit is None:
+                    children_ok = False
+                    finding("cancellation-not-propagated", "run.dec.json",
+                            f"child run {ch['run_id']} has no run certificate in --runs-dir (still open, or not supplied) "
+                            f"within {cancel_s} s of the parent's cancellation at {t0_text}")
+                    continue
+                cp, child = hit
+                errs = list(validator.iter_errors(child))
+                ckey, cwhy = resolve(child, "keys")
+                if errs or ckey is None or not verify_signature(child, ckey):
+                    children_ok = False
+                    finding("cancellation-not-propagated", "run.dec.json",
+                            f"child run {ch['run_id']} ({cp}): its run certificate does not verify "
+                            f"({'schema' if errs else cwhy or 'signature invalid'}); its termination is not evidence")
+                    continue
+                term = child["manifest"].get("termination")
+                closed = parse_ts(child["issued_at"])
+                if term not in ("cancelled", "completed"):
+                    children_ok = False
+                    finding("cancellation-not-propagated", "run.dec.json",
+                            f"child run {ch['run_id']} has termination {term or 'unrecorded'} (needs cancelled | completed; binding B14)")
+                elif closed > deadline:
+                    children_ok = False
+                    finding("cancellation-not-propagated", "run.dec.json",
+                            f"child run {ch['run_id']} closed ({term}) at {child['issued_at']}, after the parent's cancellation "
+                            f"{t0_text} + cancel_propagation_s {cancel_s} (binding B14)")
+                else:
+                    print(f"  child              {ch['run_id']}  termination={term}  closed={child['issued_at']}  ({cp})")
+            grant_parts.append(f"(c) children: {len(children)} child run(s) of a cancelled parent checked against "
+                               f"cancel_propagation_s {cancel_s} (B14)")
+    elif children:
+        grant_parts.append(f"(c) children: {len(children)} child run(s); parent not cancelled (B14 not applicable)")
     if effect_steps:
         parts = []
         cited = {}                                             # effect certificate file -> (file, record) found in (a)
@@ -1327,6 +1431,7 @@ def main(argv=None):
         parts.append(f"(d) completion/attempts checked on {len(effect_steps)} effect step(s)")
         effect_summary = "; ".join(parts)
     print(f"effect evidence (step 1d): {effect_summary}")
+    print(f"grants and children (step 1d(c)): {'; '.join(grant_parts)}")
 
     # ---- 5. verdict ----
     rc = 0
@@ -1358,7 +1463,8 @@ def main(argv=None):
             realized = [{"step_id": m["step_id"], "flow_step": m.get("flow_step"), "via": m.get("via"),
                          "key": c["subject"].get("idempotency_key_commitment"), "attempt": c["subject"].get("attempt_id")}
                         for m, (p, c) in zip(man["steps"], steps)]
-            result = conformance_reading(fdoc, realized, outcome=man.get("outcome"), termination=man.get("termination"))
+            result = conformance_reading(fdoc, realized, outcome=man.get("outcome"), termination=man.get("termination"),
+                                         children_ok=children_ok)
             print(f"  flow:     {rf['id']}@{rf['version']}  ({fpath})")
             print(f"  realized: {realized_text(result)}")
             recorded = []

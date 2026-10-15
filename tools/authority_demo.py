@@ -36,6 +36,10 @@ Exercises spec/02-issuing-authority.md end-to-end in a temp directory:
        REFUSED (sod-violation), so is one whose approval commits to other
        inputs (approval-payload-mismatch); an approval signed with a
        registered approver key is cited and the run verifies from the bundle
+     - (H3) a step under a different task grant than the run's is REFUSED
+       (grant); a spawning step's children[] reach the manifest; a cancelled
+       parent verifies with --runs-dir (B14 unchecked without the flow's
+       cancel_propagation_s)
      - (H4) completion evidence is chained after an effect step; attempt 2
        after an `unknown` completion is REFUSED (retry-without-reconciliation)
        until a `reconciled` completion exists; closing over a missing
@@ -394,6 +398,33 @@ def main():
         ch = auth.issue_step("r-h", "s1", "ND1", hosted, salted_commitment({"a": 1})[0], salted_commitment({"b": 2})[0], GEN_ENV, conf)
         expect("ND1 hosted accepted for the entered configuration record (digest = the companion flow's)",
                ch["method"]["kind"] == "hosted" and ch["method"]["digest"] == "sha256:" + me.DISPUTE_CLASSIFIER_SHA256)
+
+        # 4d (H3): one task grant per run (gate 2h); a spawning step's children[] reach the manifest; with
+        #          --runs-dir the verifier checks a cancelled parent's children (B14)
+        grant = sha(me.jcs({"task_id": "task-demo", "scope": sha(b"scope"), "expiry": "2026-12-31T23:59:59Z"}))
+        child_grant = sha(me.jcs({"task_id": "task-demo.1", "scope": sha(b"narrower"), "expiry": "2026-12-31T23:59:59Z"}))
+        pair = tmp / "pair"; (pair / "parent").mkdir(parents=True); (pair / "child").mkdir()
+        issue(auth, pair / "parent", "r-parent", "s1", "ND0", method("request-normalize-1.0.0"),
+              {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}}, DET_ENV, REPLAY, task_grant=grant)
+        refused("s2 under a different task grant than the run's (B13)", "grant",
+                lambda: issue(auth, pair / "parent", "r-parent", "s2", "ND0", method("session-policy-1.0.0"),
+                              {"session_valid": True, "role": "customer"}, {"authorized": True}, DET_ENV, REPLAY, task_grant=child_grant))
+        c2 = issue(auth, pair / "parent", "r-parent", "s2", "ND0", method("session-policy-1.0.0"),
+                   {"session_valid": True, "role": "customer"}, {"authorized": True}, DET_ENV, REPLAY, task_grant=grant,
+                   children=[{"run_id": "r-child", "task_grant_commitment": child_grant}])
+        run_p = auth.issue_run("r-parent", "demo/1", termination="cancelled")
+        (pair / "parent" / "run.dec.json").write_text(json.dumps(run_p, indent=2, sort_keys=True))
+        issue(auth, pair / "child", "r-child", "s1", "ND0", method("rate-card-price-1.0.0"),
+              {"quantity": 3, "unit_price": 149.99}, {"price": 449.97}, DET_ENV, REPLAY, task_grant=child_grant)
+        run_c = auth.issue_run("r-child", "lookup/0.1", termination="cancelled")
+        (pair / "child" / "run.dec.json").write_text(json.dumps(run_c, indent=2, sort_keys=True))
+        expect("spawning step's children[] aggregated into manifest.children[]; parent cancelled with terminated_at",
+               run_p["manifest"]["children"] == c2["children"] and run_p["manifest"]["termination"] == "cancelled"
+               and "terminated_at" in run_p["manifest"])
+        rc, out = verify(pair / "parent", bundle, "--runs-dir", pair)
+        expect("cancelled parent verifies; B13 grant agreement checked; B14 unchecked without a declaration of cancel_propagation_s",
+               rc == 0 and "(c) grant agreement (B13) checked on 2 member(s)" in out
+               and "cancellation propagation (B14) UNCHECKED (no declaration of cancel_propagation_s)" in out)
 
         # 5: rotate, issue run B under k2, both verify
         k2 = store.rotate()
