@@ -1,7 +1,7 @@
 {
   "dec_version": "0.2",
-  "head": "sha256:c9c68c96a7fcb4bb80b67438d301c699f802f0158f0fb79efe1e93aff2b05c68",
-  "issued_at": "2026-10-11T02:00:54Z",
+  "head": "sha256:3cfafc3971fcff909c9d0152efa8d4c60ff9226580a5e610ab2cb96f34c99b8c",
+  "issued_at": "2026-10-15T07:17:28Z",
   "issuer": {
     "id": "operator.example",
     "key_id": "k-2026-10"
@@ -11,17 +11,17 @@
     "agent_version": "ops-agent/0.9.0",
     "steps": [
       {
-        "cert_digest": "sha256:d4b12b5ff42c20a80b58906185c2a303ddcb89986c49ca6f88cf51965987f067",
+        "cert_digest": "sha256:dcc0de9f50548eec5325c6dd8f4ea883e92b5da98288f326db7ae84e4ebc0fd4",
         "class": "ND0",
         "step_id": "s1"
       },
       {
-        "cert_digest": "sha256:29d45e9d3260b65d83392ac9fda3846be7f5e5261f099fecb367f66c4f4cf1c4",
+        "cert_digest": "sha256:4f1332c99d4251fc5a700c1fe8f6721b538d2af7edc7b8b948b9c5c3ddb93394",
         "class": "ND2",
         "step_id": "s2"
       },
       {
-        "cert_digest": "sha256:c9c68c96a7fcb4bb80b67438d301c699f802f0158f0fb79efe1e93aff2b05c68",
+        "cert_digest": "sha256:3cfafc3971fcff909c9d0152efa8d4c60ff9226580a5e610ab2cb96f34c99b8c",
         "class": "ND0",
         "step_id": "s3"
       }
@@ -29,13 +29,13 @@
   },
   "signature": {
     "alg": "Ed25519",
-    "value": "FUpK9/sCJtYHKiVXTWFT703/h65va3iREIr05Z6B9Un/4mTd4cE0lxjOyvHJrqFhcGFR0o2Yv224C+8WyB/mCg=="
+    "value": "8+Il+YKOT076QpDOCbGcVe1Q6BpmO8iV9Y9okjSnpwGYx6rIQXjt9OI/dbSio9HCxIIEGIzaGC5vT5NLTXfPBg=="
   },
   "subject": {
-    "run_id": "r-7d0de27c409b"
+    "run_id": "r-bcfba79fb08c"
   },
   "time_bounds": {
-    "end": "2026-10-11T02:00:54Z",
-    "start": "2026-10-11T02:00:54Z"
+    "end": "2026-10-15T07:17:28Z",
+    "start": "2026-10-15T07:17:28Z"
   }
 }

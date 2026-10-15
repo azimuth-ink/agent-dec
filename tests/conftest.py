@@ -59,7 +59,7 @@ def run_verifier(capsys, *args):
     return rc, out
 
 
-def fl(step, version="2.0.0", flow_id="quote-issue"):
+def fl(step, version="2.1.0", flow_id="quote-issue"):
     return {"id": flow_id, "version": version, "step": step}
 
 
@@ -164,8 +164,8 @@ class Minter:
         return cert
 
     def quote_run(self, name, trace=TRACE, steps=("s1", "s2", "s3", "s4", "s5", "s6"), unbound=(),
-                  flow_id="quote-issue", version="2.0.0", closure=None):
-        """A quote-issue@2.0.0 run over the given declared steps (in that
+                  flow_id="quote-issue", version="2.1.0", closure=None):
+        """A quote-issue@2.1.0 run over the given declared steps (in that
         order), all ND0 except s5 (ND2); ids in `unbound` are issued without
         subject.flow. `closure`: keyword arguments for issue_run (outcome,
         termination, via, ...). Returns (dir, [certs], run)."""

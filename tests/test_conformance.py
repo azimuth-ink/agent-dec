@@ -168,7 +168,7 @@ def test_end_to_end_readings_on_minted_runs(minter, capsys):
     for i, (steps, unbound, expected) in enumerate(cases):
         trace = f"{i:032x}"                                          # one run (= one trace) per case
         d, certs, run = minter.quote_run(f"run{i}", trace=trace, steps=steps, unbound=unbound)
-        rc, out = run_verifier(capsys, "--dir", d, "--pubkey", minter.pubkey, "--flow-registry", FLOWS)
+        rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", minter.bundle, "--flow-registry", FLOWS)
         assert rc == 0, out                                      # evidence intact in every case
         assert "RUN VERDICT: verified" in out
         assert expected in out, out

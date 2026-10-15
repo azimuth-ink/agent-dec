@@ -9,8 +9,8 @@ from conftest import REPO, EXAMPLES, FLOWS, CANON
 
 VERSION = "0.2.0"
 RELEASE_DATE = "2026-10-10"
-POLYDIAGRAM_COMMIT = "azimuth-ink/polydiagram@9345577"
-CANON_SHA256 = "adff7b89ab89311ef0e6f110a7125ec4d9317cdd296a928fea04aaef7d71fe91"
+POLYDIAGRAM_COMMIT = "azimuth-ink/polydiagram@ce3598f"
+CANON_SHA256 = "bcbf43158c31ab7b5ca5dde55de1fe48c81891eacc05def4f1d188a49beb148b"
 LIMITS_CHECK_SHA256 = "fad9362bcab1866e2e08bfb0f98c5a199b01b231ad13b855dcee86444e43d6b6"
 
 PYPROJECT = (REPO / "pyproject.toml").read_text()

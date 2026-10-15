@@ -1,7 +1,7 @@
 {
   "chain": {
     "position": 2,
-    "prev": "sha256:d4b12b5ff42c20a80b58906185c2a303ddcb89986c49ca6f88cf51965987f067"
+    "prev": "sha256:dcc0de9f50548eec5325c6dd8f4ea883e92b5da98288f326db7ae84e4ebc0fd4"
   },
   "dec_version": "0.2",
   "environment": {
@@ -30,10 +30,10 @@
     "type": "conformance_report"
   },
   "inputs": {
-    "commitment": "sha256:2c6c65f9900dacf8c95c6bc8087292392714e22dcb333d588df58bf30d6826bc",
+    "commitment": "sha256:f3846affff8fc75a799ef5061fdd03626d5c7d7f73be1a5a4f63c52e312ac9bb",
     "scheme": "salted-jcs-sha256"
   },
-  "issued_at": "2026-10-11T02:00:54Z",
+  "issued_at": "2026-10-15T07:17:28Z",
   "issuer": {
     "id": "operator.example",
     "key_id": "k-2026-10"
@@ -44,16 +44,16 @@
     "version": "1.2.0"
   },
   "outputs": {
-    "commitment": "sha256:a1a718108ea1f15a806514c34679143e8a4d44b9abad402b6720921d7b457d88",
+    "commitment": "sha256:fbc5a8574b585045cdc78e13b781acfd1c8502a70fe7409129ed8d15b260868c",
     "scheme": "salted-jcs-sha256"
   },
   "signature": {
     "alg": "Ed25519",
-    "value": "+DnckyLazNKkpTJ1f/FPlRttdzm3fz+692rChQuBxfyPkmWCQLYay/zj3GpTzSbqHFRKzxkUqTI2ILU3tKX+AA=="
+    "value": "5S0FT1qF8fdJukP8kU3oacZOX7D7KvCaGZ51qD/ytoCLN4Hxt61IP5QvDUR+K7CZ1t8s4fwqi9dTikj1SutTBA=="
   },
   "subject": {
     "class": "ND2",
-    "run_id": "r-7d0de27c409b",
+    "run_id": "r-bcfba79fb08c",
     "step_id": "s2"
   }
 }

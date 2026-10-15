@@ -11,7 +11,7 @@ import pytest
 
 from conftest import EXAMPLES, FLOW_BOUND, NEGATIVE, LEGACY, vd
 
-RUNS = {"cargo": EXAMPLES, "flow-bound": FLOW_BOUND, "negative": NEGATIVE, "legacy-v0.1": LEGACY}
+RUNS = {"cargo": EXAMPLES, "flow-bound": FLOW_BOUND, "negative": NEGATIVE, "legacy-v0.1": LEGACY, "hosted": EXAMPLES / "hosted"}
 SAMPLES_PER_FILE = 16
 WHITESPACE = b" \t\r\n"
 
@@ -50,17 +50,17 @@ def verify(d, extra):
 @pytest.mark.parametrize("name", list(RUNS))
 def test_every_flipped_byte_fails_verification(name, tmp_path, capsys):
     src = RUNS[name]
-    extra = ["--pubkey", str(EXAMPLES / "issuer-pubkey.pem")] if name == "negative" else []
+    # key material: the committed trust bundle (found under examples/ by the default lookup; the evidence
+    # artifacts of the flow-bound runs need its policy_authorities[] class)
+    extra = ["--trust-bundle", str(EXAMPLES / "trust-bundle.json")] if name != "legacy-v0.1" else []
     if name == "negative":
         extra += ["--disclosure", str(FLOW_BOUND / "disclosure"), "--flow-registry", str(FLOW_BOUND / "flows")]
     if name == "flow-bound":
         extra += ["--flow-registry", str(FLOW_BOUND / "flows")]
     work = tmp_path / name
     shutil.copytree(src, work)
-    if name == "flow-bound":
-        shutil.rmtree(work / "negative")
-    if name == "negative":
-        pass
+    for sub in ("negative", "variants", "cancelled", "hosted", "flow-bound"):
+        shutil.rmtree(work / sub, ignore_errors=True)
     baseline = verify(work, extra)
     capsys.readouterr()
     assert baseline == (1 if name == "negative" else 0)
@@ -94,6 +94,7 @@ def test_flipping_a_whitespace_byte_is_not_a_content_change(tmp_path, capsys):
     work = tmp_path / "cargo"
     shutil.copytree(EXAMPLES, work)
     shutil.rmtree(work / "flow-bound")
+    shutil.rmtree(work / "hosted")
     p = work / "step-s1.dec.json"
     data = p.read_bytes()
     i = data.index(b"\n  ") + 1

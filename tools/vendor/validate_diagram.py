@@ -1,4 +1,4 @@
-# vendored from azimuth-ink/polydiagram@9345577 — canonical copy lives there (tools/validate_diagram.py); do not edit here.
+# vendored from azimuth-ink/polydiagram@ce3598f — canonical copy lives there (tools/validate_diagram.py); do not edit here.
 # docs/diagrams/SOURCE records the sha256 of everything below this two-line header; tools/check_topology.py verifies it.
 #!/usr/bin/env python3
 """Polydiagram — diagram validator (Topology / Layer / View / Interaction).
@@ -34,6 +34,13 @@ valid), enforces:
   DG12 (--flows-dir) every flow step carrying slo / required_telemetry /
        debug_scenarios validates against the flow schema's answerability
        definitions — reported under the diagram gate
+  DG13 (2026-10-11) Interaction: messages[].via, when present, is primary
+       or on_fail (also enforced by schema); if `flow` is set (requires
+       --flows-dir), every message with via on_fail and a flow_step names a
+       step that is the `to` target of at least one declared on_fail edge
+       of that flow — otherwise a finding naming the message's seq and
+       flow_step. Absent via is read as primary and is not checked; via
+       on_fail without flow_step is permitted and unchecked.
 
 Referenced documents are fully validated transitively (memoized).
 Exit 0 = valid; 1 = findings; 2 = usage/load error.
@@ -243,6 +250,18 @@ def _flow_steps(doc):
     return [s for s in ((doc.get("spec") or {}).get("steps") or []) if isinstance(s, dict)]
 
 
+def _on_fail_targets(steps):
+    """Step ids that are the `to` target of at least one declared on_fail
+    edge of the flow (DG13). Only on_fail edges: spec/02 names the declared
+    degradation edge, not a loop's or an effect step's on_exceed."""
+    out = set()
+    for s in steps:
+        of = s.get("on_fail")
+        if isinstance(of, dict) and isinstance(of.get("to"), str):
+            out.add(of["to"])
+    return out
+
+
 def check_view(ctx, ref, doc):
     base = load_doc(ctx, doc["base"], ref)
     layer_ids = set()
@@ -300,11 +319,12 @@ def check_interaction(ctx, ref, doc):
 
     flow_ref = doc.get("flow")
     steps = None
+    degradation_targets = set()
     if flow_ref is not None:
         key = (flow_ref["id"], flow_ref["version"])
         label = f"{key[0]}@{key[1]}"
         if ctx.flows is None:
-            print(f"note: {ref} binds flow {label}; pass --flows-dir to check flow_step/nd_class bindings (DG11)",
+            print(f"note: {ref} binds flow {label}; pass --flows-dir to check flow_step/nd_class bindings (DG11) and via (DG13)",
                   file=sys.stderr)
         else:
             matches = ctx.flow_index.get(key, [])
@@ -315,6 +335,7 @@ def check_interaction(ctx, ref, doc):
                               + ", ".join(str(m[0]) for m in matches))
             else:
                 steps = {s.get("id"): s for s in _flow_steps(matches[0][1])}
+                degradation_targets = _on_fail_targets(steps.values())
 
     last_seq = None
     for i, m in enumerate(doc["messages"]):
@@ -335,12 +356,19 @@ def check_interaction(ctx, ref, doc):
             step = steps.get(fs)
             if step is None:
                 ctx.fail(where, f"DG11: flow_step '{fs}' is not a step of flow '{flow_ref['id']}@{flow_ref['version']}'")
-            elif "nd_class" in m:
-                declared = step.get("nd_class")
-                if declared is None:
-                    ctx.fail(where, f"DG11: message nd_class '{m['nd_class']}' but step '{fs}' declares no nd_class")
-                elif declared != m["nd_class"]:
-                    ctx.fail(where, f"DG11: message nd_class '{m['nd_class']}' != step '{fs}' declared nd_class '{declared}'")
+            else:
+                if "nd_class" in m:
+                    declared = step.get("nd_class")
+                    if declared is None:
+                        ctx.fail(where, f"DG11: message nd_class '{m['nd_class']}' but step '{fs}' declares no nd_class")
+                    elif declared != m["nd_class"]:
+                        ctx.fail(where, f"DG11: message nd_class '{m['nd_class']}' != step '{fs}' declared nd_class '{declared}'")
+                # DG13 — a message that says it realizes a degradation edge names a
+                # step the flow declares as a degradation target (absent via = primary,
+                # unchecked; via on_fail without flow_step is permitted and unchecked)
+                if m.get("via") == "on_fail" and fs not in degradation_targets:
+                    ctx.fail(where, f"DG13: message seq {m['seq']} via on_fail: flow_step '{fs}' is not the to target of "
+                                    f"any declared on_fail edge of flow '{flow_ref['id']}@{flow_ref['version']}'")
 
 
 def load_flows(ctx, flows_dir, excludes=()):
@@ -407,7 +435,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("docs", nargs="+", help="Topology/Layer/View/Interaction YAML files (repo-root-relative)")
     ap.add_argument("--root", default=".", help="repo root that all refs resolve against")
-    ap.add_argument("--flows-dir", help="load *.flow.yaml under this directory for the cross-checks DG9–DG12 and interaction flow bindings (DG11)")
+    ap.add_argument("--flows-dir", help="load *.flow.yaml under this directory for the cross-checks DG9–DG12 and interaction flow bindings (DG11, DG13)")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                     help="skip flows under --flows-dir whose relative path matches GLOB (repeatable, e.g. 'negative/*')")
     args = ap.parse_args(argv)

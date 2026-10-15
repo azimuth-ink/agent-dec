@@ -908,8 +908,9 @@ class Authority:
         `outcome-undeclared`), `termination` (completed | failed | cancelled |
         expired; `terminated_at` is written beside it, from the runtime's
         report or this authority's clock), `via` ({step_id: primary |
-        on_fail}; when a dict is given every manifest entry carries `via`,
-        defaulting to primary); `completion_none` ({step_id: reason}) for
+        on_fail}, or a list per occurrence of a repeated step; when a dict
+        is given every manifest entry carries `via`, defaulting to primary);
+        `completion_none` ({step_id: reason}) for
         every effect step whose chain has no completion evidence — closure
         is refused (`completion-missing`) when such a step has no reason, so
         the run is never closed silently over a missing completion. The
@@ -949,9 +950,11 @@ class Authority:
             manifest["termination"] = termination
             manifest["terminated_at"] = terminated_at or now_iso()
         if via is not None:
-            bad = {k: v for k, v in via.items() if v not in ("primary", "on_fail")}
+            bad = {k: v for k, v in via.items()
+                   if not (v in ("primary", "on_fail") or (isinstance(v, list) and all(x in ("primary", "on_fail") for x in v)))}
             if bad:
-                raise PolicyError("schema", f"via must map step ids to primary | on_fail: {bad}")
+                raise PolicyError("schema", f"via must map step ids to primary | on_fail (or a list per occurrence): {bad}")
+        seen_via: dict = {}
         children = [ch for c in certs for ch in c.get("children", [])]            # 2h: aggregated from the spawning steps
         if children:
             manifest["children"] = children
@@ -963,7 +966,12 @@ class Authority:
             if "flow" in c["subject"]:
                 entry["flow_step"] = c["subject"]["flow"]["step"]
             if via is not None:
-                entry["via"] = via.get(c["subject"]["step_id"], "primary")
+                v = via.get(c["subject"]["step_id"], "primary")
+                if isinstance(v, list):                                    # per occurrence of a repeated step, in chain order
+                    n = seen_via.get(c["subject"]["step_id"], 0)
+                    seen_via[c["subject"]["step_id"]] = n + 1
+                    v = v[n] if n < len(v) else "primary"
+                entry["via"] = v
             if "idempotency_key_commitment" in c["subject"]:               # an effect step: B10's explicit alternative
                 ident = self._ident(c)
                 if not any(self._ident(m) == ident and m["chain"]["position"] > c["chain"]["position"] for m in completions):

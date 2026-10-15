@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://azimuth.ink/schemas/flow.spec/v0.2/flow.schema.json",
   "title": "Flow v0.2",
-  "description": "A declared, governed business flow: a named, versioned, owner-attributed path over a typed component graph, carrying criticality, SLOs and telemetry requirements. Steps form a DAG via `next`, with bounded iteration through the `loop` kind. v0.2 adds, per step and all optional: `criticality`, `nd_class`, `method` (digest required for ND0/ND1), and the answerability block (`slo`, `required_telemetry`, `debug_scenarios`) consumed by the companion coverage method. `apiVersion: flow.spec/v0.1` is still accepted (the validator warns R-DEPRECATED and validates such documents against the frozen v0.1 schema, flow.schema.v0.1.json). Criticality is P0..P3; the v0.1 values tier-1..tier-3 are deprecated aliases (tier-1→P0, tier-2→P1, tier-3→P2) accepted through flow.spec/v0.x and removed at v1.0. See spec/01-flow-descriptor.md. Referential and graph checks (R1–R11) are performed by tools/validate_flows.py, not this schema.",
+  "description": "A declared, governed business flow: a named, versioned, owner-attributed path over a typed component graph, carrying criticality, SLOs and telemetry requirements. Steps form a DAG via `next`, with bounded iteration through the `loop` kind. v0.2 adds, per step and all optional: `criticality`, `nd_class`, `method` (digest required for ND0/ND1), and the answerability block (`slo`, `required_telemetry`, `debug_scenarios`) consumed by the companion coverage method. The 2026-10-11 revision (within v0.2, all optional) adds flow-level `outcomes` (declared terminal outcomes; default [allow, block, clarify, review, error] when omitted — applied by the validator, never materialized), `cancel_propagation_s` and `max_decision_age_s`; per-step `on_fail: {to | outcome, latch?}` (the declared degradation path) and the `{to | outcome}` form of `bound.on_exceed` beside `fail | flag`; per-step `effect: true` and, on effect steps only, `attempts: {max, on_exceed}`; the `{name, class}` form of `required_attributes[]` entries (`class: identifier | digest | content`) beside the string form, and `telemetry.assurance_sampling_floor` (declares an assurance stream; validator rule R15); `method.kind: artifact | hosted` (default `artifact`; `hosted` not with `ND0` — R7 extended). `apiVersion: flow.spec/v0.1` is still accepted (the validator warns R-DEPRECATED and validates such documents against the frozen v0.1 schema, flow.schema.v0.1.json). Criticality is P0..P3; the v0.1 values tier-1..tier-3 are deprecated aliases (tier-1→P0, tier-2→P1, tier-3→P2) accepted through flow.spec/v0.x and removed at v1.0. See spec/01-flow-descriptor.md. Referential and graph checks (R1–R13) are performed by tools/validate_flows.py, not this schema.",
   "type": "object",
   "additionalProperties": false,
   "required": ["apiVersion", "kind", "metadata", "spec"],
@@ -47,10 +47,27 @@
             "description": { "type": "string", "maxLength": 500 }
           }
         },
+        "outcomes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/outcomeName" },
+          "description": "The flow's declared terminal outcomes (2026-10-11): a non-empty list of unique names (R13). When omitted, the default list [allow, block, clarify, review, error] applies and every rule that reads 'declared outcome' reads it; when present, the list declares ALL of the flow's outcomes — there is no merge with the default. Every on_fail.outcome and object-form on_exceed.outcome must be a member (R12)."
+        },
         "steps": {
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/step" }
+        },
+        "cancel_propagation_s": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds (2026-10-11): the window after a run's cancellation within which its child runs must record termination cancelled|completed for the cancellation to be read as convergent (binding B14). Read by the companion certificate work's verifier and the coverage engine, never by the flow validator beyond its type."
+        },
+        "max_decision_age_s": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds (2026-10-11): the oldest as_of an effect step's authorization evidence may carry relative to the step's issued_at (binding B16). Read by the companion certificate work's verifier, never by the flow validator beyond its type."
         },
         "slos": {
           "type": "object",
@@ -82,6 +99,12 @@
               "minimum": 0,
               "maximum": 1,
               "description": "Minimum effective trace sampling rate for coverage evaluation of this flow."
+            },
+            "assurance_sampling_floor": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Declares an assurance stream (2026-10-11): the boundary spans of declared steps with the flow.* and dec.* attributes and the required attributes of class identifier or digest, emitted at this floor — in [sampling_floor, 1.0] (the lower bound is R15 (i); 1.0 = unsampled) — and from which completeness, coverage and conformance are computed. On a flow that declares it every required_attributes[] entry is in object form with an explicit class (R15 (ii)); class content entries ride the sampled stream only (R15 (iii)). Absent: one stream, as before; R15 does not apply."
             }
           }
         }
@@ -110,9 +133,61 @@
       "properties": {
         "ref": { "type": "string", "pattern": "^[a-z0-9._/-]+$", "maxLength": 200, "description": "Logical reference to the reviewed, versioned executable artifact the step runs (e.g. methods/limits-check) — never inline material." },
         "version": { "$ref": "#/$defs/semver" },
-        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "Content digest of the method artifact; equals method.digest in the step certificate (binding B5). Required when nd_class is ND0 or ND1." }
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "Content digest of the method artifact (kind artifact) or of the method's configuration record (kind hosted); equals method.digest in the step certificate (binding B5). Required when nd_class is ND0 or ND1." },
+        "kind": {
+          "enum": ["artifact", "hosted"],
+          "default": "artifact",
+          "description": "artifact (default, 2026-10-11): digest is the digest of the content-addressed executable, as before. hosted: the executable cannot be content-digested (a vendor-hosted model or classifier); digest is the sha256 of its configuration record (provider, model id, version string, template digest) and the step is attested by configuration provenance with no replay. Permitted with ND1, ND2, ND3 or no class; not with ND0, which claims replay (R7, extended)."
+        }
       },
-      "description": "Content-addressed reference {ref, version, digest} to the method a step runs. `op` stays the human-readable verb; `method` sits beside it."
+      "description": "Content-addressed reference {ref, version, digest, kind?} to the method a step runs. `op` stays the human-readable verb; `method` sits beside it."
+    },
+
+    "outcomeName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "description": "A declared outcome name (e.g. allow, block, clarify, review, error)."
+    },
+
+    "degradationTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "to": { "$ref": "#/$defs/stepId", "description": "The run continues at this declared step (a step other than the carrying one; R12)." },
+        "outcome": { "$ref": "#/$defs/outcomeName", "description": "The run ends in this declared outcome (R12)." }
+      },
+      "oneOf": [
+        { "required": ["to"] },
+        { "required": ["outcome"] }
+      ],
+      "description": "Where a run goes when it leaves the primary path: exactly one of {to: <step-id>} or {outcome: <name>} (schema); both resolved by R12. Shared by on_fail, the object form of bound.on_exceed, and attempts.on_exceed."
+    },
+
+    "onFail": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "to": { "$ref": "#/$defs/stepId", "description": "The run continues at this declared step other than the carrying one (R12); the edge is an edge of the step graph for R6 and R9." },
+        "outcome": { "$ref": "#/$defs/outcomeName", "description": "The run ends in this declared outcome (R12). A step whose on_fail targets block declares nd_class ND0 or ND1 (R14, binding B12)." },
+        "latch": { "type": "boolean", "default": false, "description": "true = once taken, the run may not re-enter the primary path; a re-entry is a divergent conformance finding." }
+      },
+      "oneOf": [
+        { "required": ["to"] },
+        { "required": ["outcome"] }
+      ],
+      "description": "The step's declared degradation path (2026-10-11): the edge the run takes when the step fails. Exactly one of to / outcome (schema), plus optional latch."
+    },
+
+    "attempts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max", "on_exceed"],
+      "properties": {
+        "max": { "type": "integer", "minimum": 1, "description": "The most executions of the step the run may make under one idempotency key." },
+        "on_exceed": { "$ref": "#/$defs/degradationTarget", "description": "The degradation path taken at attempt max + 1: {to: <step-id>} or {outcome: <name>}, resolved per R12 ({to | outcome} form only — no fail | flag)." }
+      },
+      "description": "Attempt bound of an effect step (2026-10-11). Only on a step with effect: true (schema if/then). Distinct from bound by meaning, not shape: a retry re-executes the same step under the same idempotency key; a loop iterates a declared sub-path. Conformance collapses attempts into the one declared step."
     },
 
     "bound": {
@@ -121,7 +196,13 @@
       "required": ["max", "on_exceed"],
       "properties": {
         "max": { "type": "integer", "minimum": 1, "description": "Maximum number of iterations." },
-        "on_exceed": { "enum": ["fail", "flag"], "description": "At iteration max + 1: `fail` = the run fails (hard cap); `flag` = the run continues and the exceedance is a divergent conformance finding (soft cap)." }
+        "on_exceed": {
+          "oneOf": [
+            { "enum": ["fail", "flag"] },
+            { "$ref": "#/$defs/degradationTarget" }
+          ],
+          "description": "At iteration max + 1: `fail` = the run fails (hard cap; equivalent to {outcome: error}); `flag` = the run continues and the exceedance is a divergent conformance finding (soft cap); since 2026-10-11 also {to: <step-id>} or {outcome: <name>}, resolved per R12 (R8 restated)."
+        }
       },
       "description": "Iteration bound of a `loop` step. Required iff kind == loop (R8)."
     },
@@ -138,6 +219,29 @@
       "description": "Per-step objective, asserted or derived (companion coverage method §4.3). Known keys above; other budgets (cost, quality, freshness) are permitted as additional properties."
     },
 
+    "attributeName": { "type": "string", "pattern": "^[a-z][a-z0-9_.]*$" },
+
+    "attributeClass": {
+      "enum": ["identifier", "digest", "content"],
+      "description": "What kind of value the attribute carries and which stream it rides (2026-10-11): identifier — an id, label, version or decision value, joinable, never content; digest — a commitment to content (a hash), never the content; content — the content itself. identifier and digest ride the assurance stream; content rides the sampled stream only."
+    },
+
+    "requiredAttribute": {
+      "oneOf": [
+        { "$ref": "#/$defs/attributeName" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": { "$ref": "#/$defs/attributeName" },
+            "class": { "$ref": "#/$defs/attributeClass" }
+          }
+        }
+      ],
+      "description": "A required span attribute: the name as a string (the earlier form), or {name, class}. class is optional in the schema; R15 requires it on every entry of a flow that declares an assurance stream (a name-only entry is then a finding — on an assured flow the class is declared, never inferred)."
+    },
+
     "requiredTelemetry": {
       "type": "object",
       "additionalProperties": false,
@@ -151,7 +255,13 @@
             "required": ["span_name", "required_attributes"],
             "properties": {
               "span_name": { "type": "string", "minLength": 1, "maxLength": 200 },
-              "required_attributes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.]*$" } },
+              "required_attributes": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/requiredAttribute" },
+                "description": "Each entry is the attribute name (string) or, since 2026-10-11, {name, class}. On a flow that declares telemetry.assurance_sampling_floor every entry is in object form with an explicit class (R15)."
+              },
               "sampling_strategy": { "type": "string", "minLength": 1, "maxLength": 64 }
             }
           }
@@ -229,6 +339,13 @@
           "description": "Successor step ids. Omitted = the next step in document order (sequential default). Required for fanout/choice (R3) and loop (R8); validator enforces. A loop step's next may name itself or an ancestor (the back-edge) and the exit successor (R9)."
         },
         "bound": { "$ref": "#/$defs/bound" },
+        "on_fail": { "$ref": "#/$defs/onFail" },
+        "effect": {
+          "type": "boolean",
+          "default": false,
+          "description": "true (2026-10-11) declares that executing the step has an external side effect (sends, writes, pays, deletes). An effect step may declare attempts; its run evidence is the companion certificate work's authorization and completion evidence (bindings B10, B16, B17) — the descriptor declares the effect, never the evidence."
+        },
+        "attempts": { "$ref": "#/$defs/attempts" },
         "criticality": {
           "$ref": "#/$defs/criticality",
           "description": "Per-step override of metadata.criticality; defaults to the flow's."
@@ -255,6 +372,10 @@
             "required": ["method"],
             "properties": { "method": { "required": ["digest"] } }
           }
+        },
+        {
+          "if": { "properties": { "effect": { "const": true } }, "required": ["effect"] },
+          "else": { "not": { "required": ["attempts"] } }
         }
       ]
     }

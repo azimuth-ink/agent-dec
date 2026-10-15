@@ -1,52 +1,67 @@
 #!/usr/bin/env python3
-"""Generate the worked signed examples (spec v0.2) with ONE fresh ephemeral
-key, then discard the key. The committed examples are verifiable, not
-re-signable — which is the point. Never edit a generated .dec.json by hand;
-re-run this generator instead.
+"""Generate the worked signed examples (spec v0.2, revision 2026-10-11) with
+three fresh ephemeral keys — the issuing authority's, the policy authority's
+and an approver's — then discard them. The committed examples are
+verifiable, not re-signable, which is the point. Never edit a generated
+.dec.json by hand; re-run this generator instead. Every digest in the
+examples is computed here; none is written by hand.
 
 Run 1 — examples/ — the canonical signed example (no flow binding):
   s1  ND0  cargo load-margin calculation            -> replayable certificate
   s2  ND2  load-limit explanation (constrained gen) -> conformance attestation
   s3  ND0  kg-to-lb unit conversion                 -> replayable certificate
 
-Run 2 — examples/flow-bound/ — the shared running example quote-issue@2.0.0,
+Run — examples/hosted/ (D13) — one ND1 step whose method.kind is hosted:
+  the digest names a configuration record (examples/methods/dispute-
+  classifier-1.2.0.json, entered with profile hosted), evidence
+  configuration_record with replay none; never replayed. Unbound.
+
+Run 2 — examples/flow-bound/ — the shared running example quote-issue@2.1.0,
 bound to the declared flow (examples/flow-bound/flows/quote-issue.flow.yaml,
-byte-identical to the canonical descriptor) and to a trace id; run_id is the
-trace id (binding B3). Every step certificate carries subject.flow; the run
-certificate's manifest lists s1-s6 with flow_step.
+byte-identical to the canonical descriptor, sha256 FLOW_SHA256) and to a
+trace id; run_id is the trace id (binding B3). Every step certificate carries
+subject.flow and the run's task_grant_commitment (H3); the run certificate's
+manifest lists s1-s6 with flow_step and via primary, outcome allow,
+termination completed (D11).
   s1  ND0  request normalization            RUNTIME-ASSIGNED (undeclared in the flow)
-  s2  ND0  session-policy evaluation         RUNTIME-ASSIGNED (undeclared in the flow)
-  s3  ND0  rate-card pricing                 RUNTIME-ASSIGNED (undeclared in the flow)
+  s2  ND0  session-policy evaluation         RUNTIME-ASSIGNED
+  s3  ND0  rate-card pricing                 RUNTIME-ASSIGNED
   s4  ND0  methods/limits-check 3.1.0        DECLARED ND0 — digest checked at issuance (B5)
-  s5  ND2  prompts/quote-document 1.0.0      DECLARED ND2 — attestation (conformance report)
-  s6  ND0  notification-envelope composition RUNTIME-ASSIGNED (undeclared in the flow)
+  s5  ND2  prompts/quote-document 1.0.0      DECLARED ND2 — attestation with the claims manifest (H5):
+                                             a value claim on s4 /decision, a citation claim on s3
+  s6  ND0  notification-envelope composition RUNTIME-ASSIGNED class; DECLARED effect step: authorization
+                                             evidence (policy-decision record, H1) -> certificate ->
+                                             completion evidence with an external_ref_commitment (H4)
 The flow declares a nondeterminism class only for s4 and s5; the classes of
 s1, s2, s3 and s6 are what this generator's runtime asserted and the issuing
-policy accepted, and are the only class of record for those steps (paper
-§4.4). Another runtime could issue them differently without any
-declaration-side finding.
+policy accepted (paper §4.4).
 
-Negative example — examples/flow-bound/negative/ — a copy of run 2 in which
-the s4 certificate carries subject.flow.step = "s3" (subject.step_id stays
-"s4"), re-signed with the same key, with the chain after it re-closed (s5, s6
-and the run certificate re-signed over the new digests; s1-s3 are byte-
-identical copies). The issuing authority's gate 2b would refuse this
-certificate, so it is signed around the gate on purpose: the verifier must
-fail it with `flow-binding-mismatch` (reason step-id) and nothing else.
+Variants (each from its own generator function, droppable alone):
+  flow-bound/variants/s5-degraded/   (D11) s5 fails; s6 via the latched on_fail edge; convergent
+  flow-bound/variants/s6-reconciled/ (H4)  attempt 1 completes unknown -> reconciled; no attempt 2
+  flow-bound/variants/s6-approval/   (H2)  the authorization cites a human_approval (approvals/<digest>.json)
+  flow-bound/cancelled/{parent,child}/ (H3) s3 spawned a child; both cancelled within cancel_propagation_s
 
-Both runs are issued through the reference authority (tools/dec_authority.py),
-so the flow-bound run passed the issuance policy gate 2b-2e: s4's method
-digest was checked against the declaration (binding B5) at issuance.
+Negatives — flow-bound/negative/ — each fails with exactly its named finding
+and nothing else (minted around the policy gate where the gate would refuse):
+  negative/                              (v0.2) s4 bound to flow.step s3 -> flow-binding-mismatch (step-id)
+  negative/latched-reentry/              (D11) re-entry after the latch -> divergent reading (exit 2 with --require-convergent)
+  negative/claim-commitment-mismatch/    (H5)  wrong commitment on s5's value claim
+  negative/effect-without-authorization/ (H1)  a deny followed by a certificate
+  negative/sod-violation/                (H2)  approval signed with the certificate's own issuer key
+  negative/approval-payload-mismatch/    (H2)  the input changed after approval
+  negative/retry-without-reconciliation/ (H4)  attempt 2 after unknown with no reconciliation
+  negative/cancellation-not-propagated/  (H3)  the child kept running (completed after the window)
 
 Also written: the method artifacts (examples/methods/*.json, RFC 8785
 canonical bytes, no trailing newline — limits-check-3.1.0.json is asserted
 byte-for-byte against the digest the canonical descriptor carries), the
-disclosure files (payload + salt) enabling commitment checks and ND0 replay by
-tools/verify_dec.py, and the issuer public key (examples/issuer-pubkey.pem,
-shared by both runs).
+disclosure files (payload + salt; an outputs file may carry per-field salts
+for path-level claims), the issuer public key (examples/issuer-pubkey.pem)
+and the trust bundle (examples/trust-bundle.json: keys[],
+policy_authorities[], approvers[] — what verifies the s6 evidence).
 
-Canonicalization is RFC 8785 via the `rfc8785` library (the v0.1 generator's
-JCS-compatible subset is retired; see CHANGELOG).
+Canonicalization is RFC 8785 via the `rfc8785` library.
 """
 import argparse
 import base64
@@ -66,7 +81,8 @@ from verify_dec import resolve_pointer  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 IMAGE = sha(b"example-image")
 LIMITS_CHECK_SHA256 = "fad9362bcab1866e2e08bfb0f98c5a199b01b231ad13b855dcee86444e43d6b6"
-FLOW_ID, FLOW_VERSION = "quote-issue", "2.0.0"      # the canonical descriptor the flow-bound runs bind to
+FLOW_ID, FLOW_VERSION = "quote-issue", "2.1.0"      # the canonical descriptor the flow-bound runs bind to
+FLOW_SHA256 = "bcbf43158c31ab7b5ca5dde55de1fe48c81891eacc05def4f1d188a49beb148b"   # canon §7.1 bytes, incl. trailing newline
 REPLAY = {"type": "replay_recipe", "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}}
 DET_ENV = {"image_digest": IMAGE, "runtime": "det-runtime/1.4"}
 
@@ -150,15 +166,16 @@ def step_stem(sid: str, attempt) -> str:
     return sid if attempt in (None, 1) else f"{sid}.attempt-{attempt}"
 
 
-def unique(path: pathlib.Path, *suffixes) -> pathlib.Path:
-    """`path` unless it exists; then `<stem>.<suffix>.dec.json` for the first
-    free suffix (a second completion for one attempt: `.reconciled`)."""
-    if not path.exists():
+def unique(path: pathlib.Path, written: set, *suffixes) -> pathlib.Path:
+    """`path` unless this run already wrote it; then `<stem>.<suffix>.dec.json`
+    for the first free suffix (a second completion for one attempt:
+    `.reconciled`). Stale files from an earlier generation are overwritten."""
+    if path.name not in written:
         return path
     base = path.name[:-len(".dec.json")]
     for sfx in suffixes:
         cand = path.with_name(f"{base}.{sfx}.dec.json")
-        if not cand.exists():
+        if cand.name not in written:
             return cand
     raise SystemExit(f"no free file name for {path}")
 
@@ -184,6 +201,10 @@ class RunWriter:
         if self.task_grant is not None and "task_grant" not in kw:
             kw["task_grant"] = self.task_grant
         return kw
+
+    @property
+    def written(self) -> set:
+        return {n for n, _ in self.members}
 
     def _write(self, member: dict, path: pathlib.Path):
         dump(path, member)
@@ -222,7 +243,7 @@ class RunWriter:
         rec = self.auth.authorize_step(run_id, step_id, decision=decision,
                                        policy_version=policy_version or POLICY_VERSION, intended_inputs=in_c,
                                        attempt=attempt, **self._grant(kw))
-        self._write(rec, unique(self.out / f"authorization-{step_stem(sid, attempt)}.dec.json", decision,
+        self._write(rec, unique(self.out / f"authorization-{step_stem(sid, attempt)}.dec.json", self.written, decision,
                                 str(rec["chain"]["position"])))
         return rec
 
@@ -240,6 +261,8 @@ class RunWriter:
         cert = self.auth.issue_step(run_id, step_id, klass, method, in_c, out_c, environment, evidence,
                                     flow=flow, trace_id=trace_id, **self._grant(kw))
         stem = step_stem(cert["subject"]["step_id"], cert["subject"].get("attempt_id"))
+        if f"step-{stem}.dec.json" in self.written:                # a repeated step (a re-entry): keep both
+            stem = f"{stem}.{cert['chain']['position']}"
         dump(self.disclose / f"{stem}-inputs.json", {"payload": in_payload, "salt": in_salt})
         dump(self.disclose / f"{stem}-outputs.json", {"payload": out_payload, "salt": out_salt})
         self._write(cert, self.out / f"step-{stem}.dec.json")
@@ -268,7 +291,7 @@ class RunWriter:
         member = self.auth.complete_step(run_id, step_id, status=status, outputs_commitment=out_c,
                                          external_ref=ext_c, **self._grant(kw))
         stem = step_stem(member["subject"]["step_id"], member["subject"].get("attempt_id"))
-        self._write(member, unique(self.out / f"completion-{stem}.dec.json", status, str(member["chain"]["position"])))
+        self._write(member, unique(self.out / f"completion-{stem}.dec.json", self.written, status, str(member["chain"]["position"])))
         return member
 
     def close(self, run_id, agent_version, **closure):
@@ -622,6 +645,27 @@ def cancelled_pair(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path
     return trace_id, parent.certs, parent_run, parent
 
 
+def negative_reentry(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
+    """Negative (D11) — negative/latched-reentry/ — the run took s5's latched
+    on_fail edge to s6 and then re-entered the primary path: s5 and s6 ran
+    again (s6 as a new action under its own key). Every certificate is
+    issued through the gate — the authority records edges, it does not
+    enforce latches — so this is a reading negative, not a finding: the
+    conformance reading is divergent (latched re-entry, and the repeats
+    without a loop step), the evidence verdict is verified, and
+    --require-convergent exits 2."""
+    trace_id = secrets.token_hex(16)
+    w = RunWriter(auth, out, task_grant=task_grant(trace_id))
+    common_steps(w, trace_id, methods_dir, claims=False, s5_fails=True)
+    s6_effect(w, trace_id, methods_dir, inputs={"customer_ref": "cust-4471", "document_id": "none"})
+    w.step(None, None, "ND2", S5_METHOD, S5_INPUTS,
+           {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."},
+           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id)
+    s6_effect(w, trace_id, methods_dir, key=salted_commitment(f"{FLOW_ID}:{trace_id}:s6:notify:again")[0]["commitment"])
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={"s6": ["on_fail", "primary"]})
+    return trace_id, w.certs, run, w
+
+
 def negative_claim(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
     """Negative (H5) — negative/claim-commitment-mismatch/ — the s5 claims
     manifest carries a wrong commitment on its value claim (a `/decision` the
@@ -787,7 +831,18 @@ def main(argv=None):
     flows_dir = out / "flow-bound" / "flows"
     if not (flows_dir / "quote-issue.flow.yaml").exists():
         raise SystemExit(f"flow registry missing: {flows_dir / 'quote-issue.flow.yaml'} (the canonical descriptor is an input)")
+    got = sha((flows_dir / "quote-issue.flow.yaml").read_bytes())
+    if got != "sha256:" + FLOW_SHA256:
+        raise SystemExit(f"quote-issue.flow.yaml {got} is not the canonical {FLOW_ID}@{FLOW_VERSION} descriptor ({FLOW_SHA256}); "
+                         "copy its bytes, never retype them")
 
+    # a regeneration replaces the whole set: remove the generated run directories (never flows/ or methods/)
+    fb0 = out / "flow-bound"
+    for stale in (out / "hosted", fb0 / "negative", fb0 / "variants", fb0 / "cancelled", fb0 / "disclosure", out / "disclosure",
+                  fb0 / "approvals"):
+        shutil.rmtree(stale, ignore_errors=True)
+    for stale in list(out.glob("*.dec.json")) + list(fb0.glob("*.dec.json")):
+        stale.unlink()
     registry = write_methods(methods_dir)
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="dec-make-example-"))
     try:
@@ -813,7 +868,9 @@ def main(argv=None):
         variants.append(("H2 s6-approval", fb / "variants" / "s6-approval",
                          approval_variant(auth, fb / "variants" / "s6-approval", methods_dir, approver)))
         variants.append(("H3 cancelled parent/child", fb / "cancelled", cancelled_pair(auth, fb / "cancelled", methods_dir)))
-        negatives = [("H4 retry-without-reconciliation", fb / "negative" / "retry-without-reconciliation",
+        negatives = [("D11 latched-reentry (reading)", fb / "negative" / "latched-reentry",
+                      negative_reentry(auth, fb / "negative" / "latched-reentry", methods_dir)),
+                     ("H4 retry-without-reconciliation", fb / "negative" / "retry-without-reconciliation",
                       negative_retry(auth, rec[3], fb / "negative" / "retry-without-reconciliation", providers, methods_dir)),
                      ("H5 claim-commitment-mismatch", fb / "negative" / "claim-commitment-mismatch",
                       negative_claim(auth, fb / "negative" / "claim-commitment-mismatch", methods_dir)),

@@ -1,12 +1,13 @@
-# Vendored from azimuth-ink/polydiagram (branch v0.2-canon, software 0.3.0,
-# spec diagram.spec/v0.2 + flow.spec/v0.2), Apache-2.0, same author.
+# Vendored from azimuth-ink/polydiagram (Wave 3 control-plane mechanics, software 0.3.0,
+# spec diagram.spec/v0.2 + flow.spec/v0.2 with outcomes / on_fail / effect / attempts /
+# attribute classes, DG13), Apache-2.0, same author.
 # Format: one record per line — <sha256>  <path in this repository>  <path in polydiagram>
 # tools/check_topology.py (run in CI) recomputes each sha256 and fails on any drift.
 # The validator carries a two-line vendoring header; its recorded sha256 is of
 # the bytes after that header (i.e. of the upstream file exactly).
 # To refresh: copy the three files from the pinned commit, update the commit
 # line and the three sha256 values together.
-commit: azimuth-ink/polydiagram@9345577
-e87faf60882bbc2a3ff675affc128d2a7830fc030600233bbdd0a7b423062098  docs/diagrams/schemas/diagram.schema.json  spec/schemas/diagram.schema.json
-b10d95e3a47995efe3b989b3c28a552d591cff2555a744ef0dd0d9e9066e1c59  docs/diagrams/schemas/flow.schema.json  spec/schemas/flow.schema.json
-7b09e541973cc2f78ea1b60618c4887a56db51d8ef1ecc59a280a52268676f70  tools/vendor/validate_diagram.py  tools/validate_diagram.py
+commit: azimuth-ink/polydiagram@ce3598f
+38131c761b1fac930818937aa77883b2f0c52269fd076b29a4f4eb16598831d0  docs/diagrams/schemas/diagram.schema.json  spec/schemas/diagram.schema.json
+315d8aba6ff0407dec521b635fd061f21d3a6962927c4572666adfe2cd23c18e  docs/diagrams/schemas/flow.schema.json  spec/schemas/flow.schema.json
+4ff8bd4c46e3c19940469243c9d6ae517a0bc3cf914270db6c9ca8dcbe143a59  tools/vendor/validate_diagram.py  tools/validate_diagram.py

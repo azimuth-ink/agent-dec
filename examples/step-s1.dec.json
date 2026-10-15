@@ -16,10 +16,10 @@
     "type": "replay_recipe"
   },
   "inputs": {
-    "commitment": "sha256:829741319c1989f37055ad863feb5f5aa40c1eb9dd36aa46c9f03bba3086715d",
+    "commitment": "sha256:64919bf633ea4a87b02e77967faead623f6785efaa354eaeea8c2899c08d6646",
     "scheme": "salted-jcs-sha256"
   },
-  "issued_at": "2026-10-11T02:00:54Z",
+  "issued_at": "2026-10-15T07:17:28Z",
   "issuer": {
     "id": "operator.example",
     "key_id": "k-2026-10"
@@ -30,16 +30,16 @@
     "version": "2.3.1"
   },
   "outputs": {
-    "commitment": "sha256:047ca1aae6321d2c9a9fef729b322d67c76f95580aca541fe8ad0d5d4d6d95a0",
+    "commitment": "sha256:f622616d734d60275fa100c82e1ba8aef95df26283a5fbd21c7191b3838f4357",
     "scheme": "salted-jcs-sha256"
   },
   "signature": {
     "alg": "Ed25519",
-    "value": "FzfZZ8guLEjTaFGzc4dscvYYFyggGT7on872UirlSfIkBaFhbWqDxzfdg+9t+1W83ACfUa3j2Nw4IsPiyZD0Dg=="
+    "value": "jeHs8T8MvP0nZNt1dVoWs5szPkSWDsGooWIxExyNIqhhySzHBYLfh3fxEKRaJ3PHnXdXT/c5qGAMP9NRy7pNCg=="
   },
   "subject": {
     "class": "ND0",
-    "run_id": "r-7d0de27c409b",
+    "run_id": "r-bcfba79fb08c",
     "step_id": "s1"
   }
 }

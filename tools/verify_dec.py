@@ -845,14 +845,12 @@ def main(argv=None):
         # default key material: trust-bundle.json, else issuer-pubkey.pem, in --dir and its ancestors (a
         # variant or negative run directory sits two or three levels below the examples root), then examples/
         places = [ex, *list(ex.resolve().parents)[:4], ROOT / "examples"]
-        for name in ("trust-bundle.json", "issuer-pubkey.pem"):
-            hit = next((d / name for d in places if (d / name).exists()), None)
-            if hit is not None:
-                if name == "trust-bundle.json":
-                    bundle, key_source = load_trust_bundle(hit), str(hit)
-                else:
-                    args.pubkey = str(hit)
-                break
+        hit = next((d / name for d in places for name in ("trust-bundle.json", "issuer-pubkey.pem") if (d / name).exists()), None)
+        if hit is not None:
+            if hit.name == "trust-bundle.json":
+                bundle, key_source = load_trust_bundle(hit), str(hit)
+            else:
+                args.pubkey = str(hit)
     if bundle is None:
         if args.pubkey is None:
             print("no issuer public key: pass --pubkey or --trust-bundle")

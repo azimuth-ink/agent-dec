@@ -71,10 +71,12 @@ def test_additional_properties_false_everywhere():
     walk(SCHEMA)
 
 
-@pytest.mark.parametrize("p", sorted(EXAMPLES.glob("*.dec.json")) + sorted(FLOW_BOUND.glob("*.dec.json"))
-                         + sorted((FLOW_BOUND / "negative").glob("*.dec.json")) + sorted(LEGACY.glob("*.dec.json")),
-                         ids=lambda p: p.parent.name + "/" + p.name)
+@pytest.mark.parametrize("p", sorted(EXAMPLES.rglob("*.dec.json")) + sorted(EXAMPLES.rglob("approvals/*.json"))
+                         + sorted(LEGACY.glob("*.dec.json")),
+                         ids=lambda p: str(p.relative_to(REPO)))
 def test_committed_examples_validate(p):
+    """Every committed artifact — step certificates, evidence artifacts,
+    approvals, run certificates, in every run directory — validates."""
     assert errors(load(p)) == []
 
 
@@ -83,31 +85,31 @@ def test_v01_shape_validates_and_v01_may_not_carry_bindings():
     assert s1["dec_version"] == "0.1" and errors(s1) == []
     d = copy.deepcopy(s1); d["dec_version"] = "0.2"
     assert errors(d) == []                                    # the v0.1 shape is a valid v0.2 certificate
-    d = copy.deepcopy(s1); d["subject"]["flow"] = {"id": "quote-issue", "version": "2.0.0", "step": "s1"}
+    d = copy.deepcopy(s1); d["subject"]["flow"] = {"id": "quote-issue", "version": "2.1.0", "step": "s1"}
     assert errors(d) != []
     d = copy.deepcopy(s1); d["subject"]["trace_id"] = TRACE
     assert errors(d) != []
     run = load(LEGACY / "run.dec.json")
     d = copy.deepcopy(run); d["manifest"]["steps"][0]["flow_step"] = "s1"
     assert errors(d) != []
-    d = copy.deepcopy(run); d["subject"]["flow"] = {"id": "quote-issue", "version": "2.0.0"}
+    d = copy.deepcopy(run); d["subject"]["flow"] = {"id": "quote-issue", "version": "2.1.0"}
     assert errors(d) != []
 
 
 def test_v02_binding_fields():
     s4 = load(FLOW_BOUND / "step-s4.dec.json")
-    assert s4["subject"]["flow"] == {"id": "quote-issue", "version": "2.0.0", "step": "s4"}
+    assert s4["subject"]["flow"] == {"id": "quote-issue", "version": "2.1.0", "step": "s4"}
     assert s4["subject"]["trace_id"] == s4["subject"]["run_id"]
-    for bad in ({"id": "Quote", "version": "2.0.0", "step": "s4"}, {"id": "quote-issue", "version": "2.0", "step": "s4"},
-                {"id": "quote-issue", "version": "2.0.0", "step": "S4"}, {"id": "quote-issue", "version": "2.0.0"},
-                {"id": "quote-issue", "version": "2.0.0", "step": "s4", "x": 1}):
+    for bad in ({"id": "Quote", "version": "2.1.0", "step": "s4"}, {"id": "quote-issue", "version": "2.0", "step": "s4"},
+                {"id": "quote-issue", "version": "2.1.0", "step": "S4"}, {"id": "quote-issue", "version": "2.1.0"},
+                {"id": "quote-issue", "version": "2.1.0", "step": "s4", "x": 1}):
         d = copy.deepcopy(s4); d["subject"]["flow"] = bad
         assert errors(d) != [], bad
     for bad in (TRACE.upper(), TRACE[:31], TRACE + "0", "r-abc"):
         d = copy.deepcopy(s4); d["subject"]["trace_id"] = bad
         assert errors(d) != [], bad
     run = load(FLOW_BOUND / "run.dec.json")
-    assert run["subject"]["flow"] == {"id": "quote-issue", "version": "2.0.0"}
+    assert run["subject"]["flow"] == {"id": "quote-issue", "version": "2.1.0"}
     assert [m["flow_step"] for m in run["manifest"]["steps"]] == ["s1", "s2", "s3", "s4", "s5", "s6"]
     d = copy.deepcopy(run); d["subject"]["flow"]["step"] = "s1"
     assert errors(d) != []                                    # run subject.flow carries no step

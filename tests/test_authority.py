@@ -55,7 +55,7 @@ def test_gate_2b_flow_not_found(store):
     refusal(lambda: issue(auth, None, None, "ND0", m, flow=fl("s4", flow_id="no-such-flow"), trace_id=TRACE), "flow-not-found")
     e = refusal(lambda: issue(auth, None, "s3", "ND0", m, flow=fl("s4"), trace_id=TRACE), "flow-not-found")
     assert "caller step_id 's3' != subject.flow.step 's4'" in e.detail
-    refusal(lambda: issue(auth, None, None, "ND0", m, flow={"id": "quote-issue", "version": "2.0.0"}, trace_id=TRACE),
+    refusal(lambda: issue(auth, None, None, "ND0", m, flow={"id": "quote-issue", "version": "2.1.0"}, trace_id=TRACE),
             "flow-not-found")
     # no registry configured: every bound request is refused so the runtime can re-issue unbound
     none = da.Authority(store, method_registry())
@@ -73,7 +73,7 @@ def test_gate_2c_method_digest(auth):
             "method-digest")
     c = issue(auth, None, None, "ND0", method("limits-check-3.1.0"), flow=fl("s4"), trace_id=TRACE)
     assert c["subject"] == {"run_id": TRACE, "step_id": "s4", "class": "ND0", "trace_id": TRACE,
-                            "flow": {"id": "quote-issue", "version": "2.0.0", "step": "s4"}}
+                            "flow": {"id": "quote-issue", "version": "2.1.0", "step": "s4"}}
 
 
 def test_gate_2c_declared_replayable_class_without_digest(store, tmp_path):
@@ -122,7 +122,7 @@ def test_gate_2e_trace_binding(auth):
 def test_issuance_log_records_the_declaration_in_force(auth, store):
     issue(auth, None, None, "ND0", method("limits-check-3.1.0"), flow=fl("s4"), trace_id=TRACE)
     rec = [r for r in store.log_entries() if r["event"] == "issued"][-1]
-    assert rec["flow"] == {"id": "quote-issue", "version": "2.0.0", "step": "s4"}
+    assert rec["flow"] == {"id": "quote-issue", "version": "2.1.0", "step": "s4"}
     assert rec["declaration"]["path"].endswith("quote-issue.flow.yaml")
     assert rec["declaration"]["sha256"] == da.sha((FLOWS / "quote-issue.flow.yaml").read_bytes())
 
@@ -133,7 +133,7 @@ def test_run_closure_copies_bindings_and_refuses_disagreement(auth):
         issue(auth, None, None, "ND0", method(name), flow=fl(sid), trace_id=TRACE)
     issue(auth, TRACE, "extra", "ND0", method("rate-card-price-1.0.0"), trace_id=TRACE)      # unbound, same run
     run = auth.issue_run(TRACE, "quote-agent/1.0.0")
-    assert run["subject"] == {"run_id": TRACE, "trace_id": TRACE, "flow": {"id": "quote-issue", "version": "2.0.0"}}
+    assert run["subject"] == {"run_id": TRACE, "trace_id": TRACE, "flow": {"id": "quote-issue", "version": "2.1.0"}}
     assert [m.get("flow_step") for m in run["manifest"]["steps"]] == ["s1", "s2", "s3", "s4", None]
     assert "flow_step" not in run["manifest"]["steps"][4]
     # disagreement on trace_id across the run -> refuse closure
@@ -146,10 +146,10 @@ def test_run_closure_refuses_two_flow_versions(store, tmp_path):
     reg = tmp_path / "reg"; reg.mkdir()
     src = (FLOWS / "quote-issue.flow.yaml").read_text()
     (reg / "a.flow.yaml").write_text(src)
-    (reg / "b.flow.yaml").write_text(src.replace("version: 2.0.0", "version: 2.1.0"))
+    (reg / "b.flow.yaml").write_text(src.replace("version: 2.1.0", "version: 2.2.0"))
     auth = da.Authority(store, method_registry(), flow_registry=reg)
-    issue(auth, "r", None, "ND0", method("limits-check-3.1.0"), flow=fl("s4", "2.0.0"), trace_id=TRACE)
     issue(auth, "r", None, "ND0", method("limits-check-3.1.0"), flow=fl("s4", "2.1.0"), trace_id=TRACE)
+    issue(auth, "r", None, "ND0", method("limits-check-3.1.0"), flow=fl("s4", "2.2.0"), trace_id=TRACE)
     refusal(lambda: auth.issue_run("r", "a/1"), "run-binding")
 
 

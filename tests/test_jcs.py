@@ -32,20 +32,28 @@ def test_tools_share_the_library():
 @pytest.mark.parametrize("d,p", list(all_certificates()), ids=lambda x: str(x).split("/")[-1])
 def test_every_example_certificate_signature_verifies_with_library_canonicalization(d, p):
     cert = json.loads(p.read_text())
-    key_file = d / "issuer-pubkey.pem" if (d / "issuer-pubkey.pem").exists() else EXAMPLES / "issuer-pubkey.pem"
-    pub = load_pem_public_key(key_file.read_bytes())
+    if (d / "issuer-pubkey.pem").exists():                       # the legacy fixture: one key
+        pub = load_pem_public_key((d / "issuer-pubkey.pem").read_bytes())
+    else:                                                        # the examples: the trust bundle, class by kind
+        bundle = json.loads((EXAMPLES / "trust-bundle.json").read_text())
+        klass = vd.ISSUER_CLASS[vd.member_kind(cert) or "run"]
+        pub = vd.bundle_class(bundle, klass)[(cert["issuer"]["id"], cert["issuer"]["key_id"])]["pub"]
     assert vd.verify_signature(cert, pub), f"{p} does not verify under rfc8785 canonicalization"
 
 
 @pytest.mark.parametrize("d", [EXAMPLES, FLOW_BOUND])
 def test_every_example_chain_digest_and_commitment_uses_library_bytes(d):
-    steps = sorted((json.loads(p.read_text()) for p in d.glob("step-*.dec.json")), key=lambda c: c["chain"]["position"])
+    members = sorted((json.loads(p.read_text()) for p in d.glob("*.dec.json") if p.name != "run.dec.json"),
+                     key=lambda c: c["chain"]["position"])
     run = json.loads((d / "run.dec.json").read_text())
     prev = "genesis"
-    for c, m in zip(steps, run["manifest"]["steps"]):
+    manifest = iter(run["manifest"]["steps"])
+    for c in members:
         assert c["chain"]["prev"] == prev
-        prev = da.sha(rfc8785.dumps(c))               # digest over the SIGNED certificate, library bytes
-        assert m["cert_digest"] == prev
+        prev = da.sha(rfc8785.dumps(c))               # digest over the SIGNED member, library bytes
+        if "kind" in c:
+            continue                                  # evidence artifacts: in the chain, not in the manifest
+        assert next(manifest)["cert_digest"] == prev
         sid = c["subject"]["step_id"]
         for side in ("inputs", "outputs"):
             disc = json.loads((d / "disclosure" / f"{sid}-{side}.json").read_text())

@@ -10,8 +10,9 @@ Exercises spec/02-issuing-authority.md end-to-end in a temp directory:
   3. policy gate, level rules (v0.1): ND0 with unregistered method digest is
      REFUSED; ND2 without environment.model is REFUSED
   4. policy gate, flow binding (v0.2, gate 2b-2e):
-     - a flow-bound quote-issue run is ACCEPTED and verifies with the registry
-       (step 1b FB1-FB4 pass; conformance reading convergent)
+     - a flow-bound quote-issue@2.1.0 run (s6 as the effect-step triple) is
+       ACCEPTED and verifies with the registry (step 1b FB1-FB4 pass; step 1d
+       (a)/(d) pass; conformance reading convergent)
      - flow-not-found: unknown flow version, unknown step, step_id != flow.step
        are REFUSED with reason flow-not-found
      - method-digest (B5): s4 with a different digest is REFUSED
@@ -139,14 +140,15 @@ def issue_cargo_run(auth: Authority, run_id: str, out_dir: pathlib.Path):
     (out_dir / "run.dec.json").write_text(json.dumps(run, indent=2, sort_keys=True))
 
 
-def fl(step, version="2.0.0"):
+def fl(step, version="2.1.0"):
     return {"id": FLOW, "version": version, "step": step}
 
 
 def issue_quote_run(auth: Authority, trace_id: str, out_dir: pathlib.Path, s3_class="ND0", s4_class="ND0"):
-    """quote-issue@2.0.0: s1-s6 bound, run_id = trace_id. s3 (undeclared) and
+    """quote-issue@2.1.0: s1-s6 bound, run_id = trace_id. s3 (undeclared) and
     s4 (declared ND0) classes are parameters so the demo can show the class
-    rule; an ND1/ND2 issue of a step needs environment.model."""
+    rule; an ND1/ND2 issue of a step needs environment.model. s6 is the
+    flow's declared effect step: authorization -> certificate -> completion."""
     out_dir.mkdir(parents=True, exist_ok=True)
     nd0 = lambda step, name, i, o: issue(auth, out_dir, None, None, "ND0", method(name), i, o, DET_ENV, REPLAY,  # noqa: E731
                                          flow=fl(step), trace_id=trace_id)
@@ -171,8 +173,21 @@ def issue_quote_run(auth: Authority, trace_id: str, out_dir: pathlib.Path, s3_cl
           {"price": 449.97, "decision": "approve", "template": "quote-document.v1"},
           {"document_id": "doc-8c21", "summary": "Quote approved within limits; valid 30 days."},
           GEN_ENV, ATTEST, flow=fl("s5"), trace_id=trace_id)
-    nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
-        {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}})
+    s6_in = {"customer_ref": "cust-4471", "document_id": "doc-8c21"}
+    s6_out = {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}}
+    key = salted_commitment(f"quote-issue:{trace_id}:s6:notify")[0]["commitment"]
+    ic, isalt = salted_commitment(s6_in)
+    rec = auth.authorize_step(None, None, decision="allow", policy_version=sha(b"policy-v1"), intended_inputs=ic,
+                              flow=fl("s6"), trace_id=trace_id, idempotency_key=key, attempt=1)
+    (out_dir / "authorization-s6.dec.json").write_text(json.dumps(rec, indent=2, sort_keys=True))
+    oc, osalt = salted_commitment(s6_out)
+    c6 = auth.issue_step(None, None, "ND0", method("notification-envelope-1.0.0"), ic, oc, DET_ENV, REPLAY,
+                         flow=fl("s6"), trace_id=trace_id, idempotency_key=key, attempt=1)
+    write_step(out_dir, c6, s6_in, isalt, s6_out, osalt)
+    comp = auth.complete_step(None, None, status="completed", outputs_commitment=salted_commitment({"delivered": True})[0],
+                              external_ref=salted_commitment({"message_id": "m-1"})[0]["commitment"],
+                              flow=fl("s6"), trace_id=trace_id, idempotency_key=key, attempt=1)
+    (out_dir / "completion-s6.dec.json").write_text(json.dumps(comp, indent=2, sort_keys=True))
     run = auth.issue_run(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
     (out_dir / "run.dec.json").write_text(json.dumps(run, indent=2, sort_keys=True))
     return run
@@ -245,9 +260,10 @@ def main():
         # 4: flow binding — accepted issuance, verified with the registry from the bundle alone
         trace = "4bf92f3577b34da6a3ce929d0e0e4736"
         run_q = issue_quote_run(auth, trace, tmp / "runQ")
-        expect("flow-bound run: run_id == trace_id, subject.flow and manifest flow_step set",
-               run_q["subject"] == {"run_id": trace, "trace_id": trace, "flow": {"id": FLOW, "version": "2.0.0"}}
-               and [m["flow_step"] for m in run_q["manifest"]["steps"]] == ["s1", "s2", "s3", "s4", "s5", "s6"])
+        expect("flow-bound run: run_id == trace_id, subject.flow and manifest flow_step set; s6 effect triple chained",
+               run_q["subject"] == {"run_id": trace, "trace_id": trace, "flow": {"id": FLOW, "version": "2.1.0"}}
+               and [m["flow_step"] for m in run_q["manifest"]["steps"]] == ["s1", "s2", "s3", "s4", "s5", "s6"]
+               and run_q["head"] != run_q["manifest"]["steps"][-1]["cert_digest"])
         rc, out = verify(tmp / "runQ", bundle)
         expect("flow-bound run verifies; FB4 resolved from the bundle's flow_registries[]; reading convergent",
                rc == 0 and "registry half FB4 passed" in out and "reading:  convergent" in out)
