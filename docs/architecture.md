@@ -45,6 +45,25 @@ The `flows` node is new in the v0.2 topology; the authority reads it on the
 `policy lookup` path beside the method registry, and the verifier reads it on
 a `flow resolution` path beside the trust bundle.
 
+The revision of 2026-10-11 (paper §4.5–§4.6, spec 01 and 02) changes the
+component picture in two places, both to be carried into the topology and
+the interaction documents when they are regenerated. First, two further
+signers appear beside the authority's own key: a **policy authority** (node
+`policy`, group `operator`), whose signed policy-decision records the
+authority chains *before* an effect step's certificate, and **approvers**
+(node `approvers`, group `people`), whose `human_approval` attestations a
+decision record may cite by digest; the trust bundle publishes both as the
+`policy_authorities[]` and `approvers[]` classes, and the verifier resolves
+them beside `keys[]`. Second, the issuance interaction gains messages around
+an effect step — `authorize-step` (runtime → authority → policy → authority,
+chained), the step certificate as before, and `complete-step` (runtime →
+authority, chained) — and the verifier gains `reference-integrity` (step 1c)
+and `effect-evidence` (step 1d) messages between `structural` and
+`resolve-key`, plus a `load-children` message to the `store` when
+`--runs-dir` is given; the authority neither makes the policy decision nor
+refuses the step (it withholds the certificate), and the verifier reports
+findings beside verdicts, never in place of them.
+
 ## Issuance (per step) and run closure — `dec-issuance.interaction.yaml`
 
 Participants (bound to topology node ids): `runtime`, `authority`,
