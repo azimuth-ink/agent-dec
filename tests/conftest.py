@@ -84,14 +84,28 @@ class Minter:
         ic, isalt = da.salted_commitment(inputs)
         oc, osalt = da.salted_commitment(outputs)
         c = self.auth.issue_step(run_id, step_id, klass, m, ic, oc, env, ev, **kw)
-        sid = c["subject"]["step_id"]
-        stem = sid
-        if (d / f"step-{sid}.dec.json").exists():            # a repeated step: keep both certificates
-            stem = f"{sid}.{c['chain']['position']}"
+        sid, attempt = c["subject"]["step_id"], c["subject"].get("attempt_id")
+        stem = sid if attempt in (None, 1) else f"{sid}.attempt-{attempt}"   # the generator's convention
+        if (d / f"step-{stem}.dec.json").exists():            # a repeated step: keep both certificates
+            stem = f"{stem}.{c['chain']['position']}"
         dump(d / "disclosure" / f"{stem}-inputs.json", {"payload": inputs, "salt": isalt})
         dump(d / "disclosure" / f"{stem}-outputs.json", {"payload": outputs, "salt": osalt})
         dump(d / f"step-{stem}.dec.json", c)
         return c
+
+    def complete(self, d, run_id, step_id, status, outputs, external_ref=None, **kw):
+        """Completion evidence through the authority (H4); file named
+        completion-<sid>[.attempt-n][.<status>].dec.json like the generator."""
+        oc, _ = da.salted_commitment(outputs)
+        ext = da.salted_commitment(external_ref)[0]["commitment"] if external_ref is not None else None
+        m = self.auth.complete_step(run_id, step_id, status=status, outputs_commitment=oc, external_ref=ext, **kw)
+        sid, attempt = m["subject"]["step_id"], m["subject"].get("attempt_id")
+        stem = sid if attempt in (None, 1) else f"{sid}.attempt-{attempt}"
+        path = d / f"completion-{stem}.dec.json"
+        if path.exists():
+            path = d / f"completion-{stem}.{status}.dec.json"
+        dump(path, m)
+        return m
 
     def close(self, d, run_id, agent="quote-agent/1.0.0", **closure):
         r = self.auth.issue_run(run_id, agent, **closure)

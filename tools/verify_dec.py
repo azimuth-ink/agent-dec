@@ -26,6 +26,26 @@ Implements the verification procedure from the companion paper (§5):
         as passed. Any FB violation is the per-step verdict
         `flow-binding-mismatch` with its reason (step-id | run-binding |
         flow-not-found | method-digest | class).
+  1d. Effect evidence (revision 2026-10-11; spec/01 "Verification step 1d")
+        — for every effect step (declared effect: true when the flow is
+        supplied, or carrying subject.idempotency_key_commitment, or named
+        by evidence in the chain), reported in independent parts:
+        (d) completion and attempts: a kind: completion member follows the
+            certificate with the same key and attempt, or the manifest entry
+            records completion: {status: none, reason} (B10) — neither is the
+            informational note `completion-missing`; attempt_id > 1 requires
+            the previous attempt's completion with status failed | reconciled
+            (B17), else finding `retry-without-reconciliation`.
+        Findings (FINDING lines) sit beside the per-step verdicts, never in
+        place of them: the verdict set is unchanged, the run report lists
+        every finding, and a run with any finding is NOT CLEAN (exit 3 when
+        the evidence is otherwise verified; exit 1 still means an evidence
+        failure, which a finding never hides).
+      Chain members are every *.dec.json in the run directory except
+      run.dec.json: step certificates (no `kind`) and the evidence artifacts
+      (kind: completion), sorted by chain.position; the chain walk crosses
+      kinds and `head` is the digest of the last member of any kind;
+      manifest.steps[] lists step certificates only.
   2.  Signatures  — Ed25519 against the issuer key, resolved either from a
                     single --pubkey PEM or from a --trust-bundle
                     (dec-trust/0.1 or dec-trust/0.2): (issuer.id, key_id)
@@ -67,8 +87,9 @@ Implements the verification procedure from the companion paper (§5):
 Canonicalization is RFC 8785 via the `rfc8785` library (as of 0.2.0; the
 v0.1 tooling's JCS-compatible subset is retired, see CHANGELOG).
 
-Exit 0 only if every evidence check passes (and, with --require-convergent,
-the reading is convergent).
+Exit 0 only if every evidence check passes with no finding (3 = evidence
+verified but findings from steps 1c/1d; and, with --require-convergent, 2
+when the reading is not convergent).
 
 Usage:
   verify_dec.py                                   # examples/ (cargo-load-margin run)
@@ -114,6 +135,28 @@ REPLAYABLE = ("ND0", "ND1")
 # Weakest first: the run verdict is the weakest step verdict (paper §5 step 5).
 VERDICT_ORDER = ["structural-invalid", "signature-invalid", "chain-broken", "disclosed-mismatch",
                  "flow-binding-mismatch", "verified-attested", "verified-replayed"]
+# Chain members by `kind` (absent = step certificate) and the trust-bundle class that verifies each.
+CHAIN_KINDS = ("step", "authorization", "completion")
+ISSUER_CLASS = {"step": "keys", "completion": "keys", "authorization": "policy_authorities", "run": "keys"}
+COMPLETION_OK_FOR_RETRY = ("failed", "reconciled")                  # binding B17
+EXIT_FINDINGS = 3                                                   # evidence verified, but steps 1c/1d found something
+
+
+def member_kind(doc) -> str | None:
+    """'step' for a step certificate (no `kind`), 'authorization' /
+    'completion' for the evidence artifacts, else None (not a chain member)."""
+    if not isinstance(doc, dict):
+        return None
+    if "kind" not in doc:
+        return "step"
+    return doc["kind"] if doc["kind"] in CHAIN_KINDS else None
+
+
+def effect_ident(doc: dict) -> tuple:
+    """(step_id, idempotency_key_commitment|None, attempt_id|None): what an
+    effect step's certificate and its evidence are matched on (binding B10)."""
+    s = doc["subject"]
+    return s["step_id"], s.get("idempotency_key_commitment"), s.get("attempt_id")
 
 
 def jcs(obj) -> bytes:
@@ -201,24 +244,37 @@ def load_trust_bundle(path: pathlib.Path) -> dict:
     return bundle
 
 
-def build_resolver(pubkey_path, bundle: dict | None):
-    """Return resolve(cert) -> (pubkey|None, reason|None)."""
-    if bundle is not None:
-        iid = bundle["issuer"]["id"]
-        keys = {}
-        for k in bundle["keys"]:
-            keys[(iid, k["key_id"])] = {
-                "pub": load_pem_public_key(k["public_key_pem"].encode()),
-                "status": k["status"],
-                "not_before": k["not_before"],
-                "not_after": k.get("not_after"),
-            }
+def bundle_class(bundle: dict, klass: str) -> dict:
+    """{(issuer id, key_id): entry} for one trust-bundle class: `keys[]`
+    (issuer id = the bundle's issuer), or `policy_authorities[]` /
+    `approvers[]` (revision 2026-10-11; each entry carries its own `id`)."""
+    out = {}
+    for k in bundle.get(klass, []) or []:
+        iid = bundle["issuer"]["id"] if klass == "keys" else k.get("id")
+        out[(iid, k["key_id"])] = {
+            "pub": load_pem_public_key(k["public_key_pem"].encode()),
+            "status": k.get("status", "active"),
+            "not_before": k.get("not_before", ""),
+            "not_after": k.get("not_after"),
+        }
+    return out
 
-        def resolve(cert):
+
+def build_resolver(pubkey_path, bundle: dict | None):
+    """Return resolve(cert, klass='keys') -> (pubkey|None, reason|None). `klass`
+    is the trust-bundle class the artifact's issuer must resolve in: `keys`
+    for step certificates, completion evidence and run certificates;
+    `policy_authorities` for authorization evidence; `approvers` for
+    human_approval attestations. With a single --pubkey only `keys` can be
+    resolved; the other classes are unverifiable, never verified."""
+    if bundle is not None:
+        classes = {k: bundle_class(bundle, k) for k in ("keys", "policy_authorities", "approvers")}
+
+        def resolve(cert, klass="keys"):
             ident = (cert["issuer"]["id"], cert["issuer"]["key_id"])
-            e = keys.get(ident)
+            e = classes[klass].get(ident)
             if e is None:
-                return None, f"issuer key {ident[0]}/{ident[1]} not in trust bundle"
+                return None, f"issuer key {ident[0]}/{ident[1]} not in trust bundle class {klass}[]"
             if e["status"] == "revoked":
                 return None, f"key {ident[1]} is revoked"
             ts = cert["issued_at"]  # fixed-format zulu timestamps: string compare is order-correct
@@ -228,7 +284,12 @@ def build_resolver(pubkey_path, bundle: dict | None):
         return resolve
 
     pub = load_pem_public_key(pathlib.Path(pubkey_path).read_bytes())
-    return lambda cert: (pub, None)
+
+    def resolve(cert, klass="keys"):
+        if klass != "keys":
+            return None, f"no {klass}[] key material (a single --pubkey resolves keys[] only; pass --trust-bundle)"
+        return pub, None
+    return resolve
 
 
 # ---- flow registry (read-only input to step 1b and the conformance reading) ----
@@ -382,6 +443,26 @@ def _entries(realized: list) -> list:
     return out
 
 
+def _collapse_attempts(entries: list) -> list:
+    """Attempts collapse (spec/01 "Reading extended", revision 2026-10-11):
+    consecutive entries with the same flow_step whose certificates share an
+    idempotency key commitment and carry increasing attempt_id are one
+    declared step for the reading; `attempts` counts them."""
+    out = []
+    for e in entries:
+        last = out[-1] if out else None
+        if (last is not None and e["flow_step"] is not None and e["flow_step"] == last["flow_step"]
+                and e["key"] and e["key"] == last["key"] and e["attempt"] and last["last_attempt"]
+                and e["attempt"] > last["last_attempt"]):
+            last["attempts"] += 1
+            last["last_attempt"] = e["attempt"]
+            continue
+        d = dict(e)
+        d["attempts"], d["last_attempt"] = 1, e["attempt"]
+        out.append(d)
+    return out
+
+
 def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termination=None,
                         children_ok=None) -> dict:
     """`realized`: the manifest in chain order as [(step_id, flow_step|None)]
@@ -422,7 +503,7 @@ def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termina
     primary = {}
     for i, s in enumerate(flow_steps(flow_doc)):
         primary[s.get("id")] = [n for n in (s.get("next") or ([ids[i + 1]] if i + 1 < len(ids) else [])) if n in kinds]
-    entries = _entries(realized)
+    entries = _collapse_attempts(_entries(realized))
     divergent, absent, failed, degraded, notes = [], [], [], [], []
     seq = []
     for pos, e in enumerate(entries, 1):
@@ -508,7 +589,7 @@ def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termina
         elif ran:
             L = ran[-1]
             for field, kind, value, _ in degradation_edges(by_id[L]):
-                if kind == "outcome" and value == outcome and (L, field) not in exits:
+                if field == "on_fail" and kind == "outcome" and value == outcome and (L, field) not in exits:
                     exits.append((L, field))
                     degraded.append(f"{L} -> outcome {value} ({field})")
                     if value == "block":
@@ -518,6 +599,29 @@ def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termina
                                              f"{dclass or 'undeclared'} (binding B12: only an ND0/ND1 step may be the "
                                              f"source of an edge whose target is block)")
                     break
+    # --- attempts of an effect step (binding B10/B17 are the verifier's step 1d; here only the count) ---
+    for i, e in enumerate(entries):
+        fs = e["flow_step"]
+        if fs not in kinds or e["attempts"] < 1:
+            continue
+        attempts = by_id[fs].get("attempts") if isinstance(by_id[fs].get("attempts"), dict) else None
+        mx = attempts.get("max") if attempts else None
+        if isinstance(mx, int) and e["attempts"] > mx:
+            kind, value = _target(attempts.get("on_exceed"))
+            if kind == "outcome":
+                if outcome == value and (i == len(entries) - 1 or all(x["flow_step"] not in kinds for x in entries[i + 1:])):
+                    degraded.append(f"{fs} -> outcome {value} (attempts.on_exceed after {e['attempts']} attempts)")
+                    exits.append((fs, "attempts.on_exceed"))
+                else:
+                    divergent.append(f"attempts-exceeded: {fs} ran {e['attempts']} attempts > attempts.max {mx} and the run "
+                                     f"did not end in the declared on_exceed outcome {value} (outcome: {outcome})")
+            elif kind == "to":
+                nxt = entries[i + 1] if i + 1 < len(entries) else None
+                if not (nxt and nxt["flow_step"] == value and nxt["via"] == "on_fail"):
+                    divergent.append(f"attempts-exceeded: {fs} ran {e['attempts']} attempts > attempts.max {mx} and the run "
+                                     f"did not continue at the declared on_exceed step {value} via on_fail")
+            else:
+                divergent.append(f"attempts-exceeded: {fs} ran {e['attempts']} attempts > attempts.max {mx} (no on_exceed declared)")
     if children_ok is False:
         divergent.append("cancellation-not-propagated: a child run of this cancelled parent was not cancelled or "
                          "completed within cancel_propagation_s (step 1d(c))")
@@ -566,10 +670,12 @@ def realized_text(result: dict) -> str:
     """The manifest in the paper's notation: `[sid]` for an unbound entry,
     `->sid` for an entry reached via a declared on_fail edge."""
     parts = []
-    for e in result.get("entries") or _entries(result["manifest"]):
+    for e in result.get("entries") or _collapse_attempts(_entries(result["manifest"])):
         txt = e["flow_step"] if e["flow_step"] is not None else f"[{e['step_id']}]"
         if e["via"] == "on_fail":
             txt = "->" + txt
+        if e.get("attempts", 1) > 1:
+            txt += f"×{e['attempts']}"
         parts.append(txt)
     return " ".join(parts) or "(empty)"
 
@@ -578,12 +684,12 @@ def realized_text(result: dict) -> str:
 def main(argv=None):
     ap = argparse.ArgumentParser(description="DEC reference verifier (offline)")
     ap.add_argument("--dir", default=str(ROOT / "examples"),
-                    help="run directory: step-*.dec.json + run.dec.json (default: examples/)")
-    ap.add_argument("--pubkey", help="issuer public key PEM (default: issuer-pubkey.pem in --dir, its parent, or examples/)")
-    ap.add_argument("--trust-bundle", help="dec-trust/0.1 or dec-trust/0.2 bundle; overrides --pubkey")
+                    help="run directory: *.dec.json chain members (step certificates and evidence artifacts) + run.dec.json (default: examples/)")
+    ap.add_argument("--pubkey", help="issuer public key PEM (default: trust-bundle.json, else issuer-pubkey.pem, found in --dir, its ancestors, or examples/)")
+    ap.add_argument("--trust-bundle", help="dec-trust/0.1 or dec-trust/0.2 bundle; overrides --pubkey (needed to resolve policy_authorities[] and approvers[])")
     ap.add_argument("--flow-registry", action="append", default=[], metavar="DIR",
                     help="directory of *.flow.yaml (repeatable); enables the registry half of step 1b and the conformance reading")
-    ap.add_argument("--disclosure", help="directory of <step>-inputs.json / <step>-outputs.json (default: <dir>/disclosure)")
+    ap.add_argument("--disclosure", help="directory of <step>-inputs.json / <step>-outputs.json (attempt n > 1: <step>.attempt-<n>-…) (default: <dir>/disclosure)")
     ap.add_argument("--methods", help="directory of method artifacts for ND0 replay (default: <dir>/methods, else examples/methods)")
     ap.add_argument("--require-convergent", action="store_true",
                     help="exit 2 when the conformance reading is not convergent (evidence verdict unchanged)")
@@ -600,17 +706,23 @@ def main(argv=None):
 
     bundle = load_trust_bundle(pathlib.Path(args.trust_bundle)) if args.trust_bundle else None
     key_source = args.trust_bundle
+    if bundle is None and args.pubkey is None:
+        # default key material: trust-bundle.json, else issuer-pubkey.pem, in --dir and its ancestors (a
+        # variant or negative run directory sits two or three levels below the examples root), then examples/
+        places = [ex, *list(ex.resolve().parents)[:4], ROOT / "examples"]
+        for name in ("trust-bundle.json", "issuer-pubkey.pem"):
+            hit = next((d / name for d in places if (d / name).exists()), None)
+            if hit is not None:
+                if name == "trust-bundle.json":
+                    bundle, key_source = load_trust_bundle(hit), str(hit)
+                else:
+                    args.pubkey = str(hit)
+                break
     if bundle is None:
-        pubkey = args.pubkey
-        if pubkey is None:
-            for cand in (ex / "issuer-pubkey.pem", ex.parent / "issuer-pubkey.pem", ROOT / "examples" / "issuer-pubkey.pem"):
-                if cand.exists():
-                    pubkey = str(cand)
-                    break
-        if pubkey is None:
+        if args.pubkey is None:
             print("no issuer public key: pass --pubkey or --trust-bundle")
             return 1
-        key_source = pubkey
+        key_source = args.pubkey
     resolve = build_resolver(None if bundle is not None else key_source, bundle)
 
     # flow registries: explicit --flow-registry, then bundle flow_registries[] with local refs
@@ -626,7 +738,7 @@ def main(argv=None):
             if "://" in ref:
                 registry_notes.append(f"bundle registry {entry.get('id')}: ref {ref} is a URL; not resolved offline")
                 continue
-            cand = (pathlib.Path(args.trust_bundle).resolve().parent / ref)
+            cand = (pathlib.Path(key_source).resolve().parent / ref)
             if not cand.is_dir():
                 cand = pathlib.Path(ref)
             if not cand.is_dir():
@@ -639,9 +751,10 @@ def main(argv=None):
                                       "material — registry content unauthenticated (countersignature format unspecified in v0.2)")
 
     # ---- load ----
-    failures = []           # printed FAILED lines
+    failures = []           # printed FAILED lines (evidence failures: they set per-step verdicts)
     verdicts = {}           # file name -> weakest verdict so far
     notes = []
+    findings = []           # printed FINDING lines (steps 1c/1d: reported beside the verdicts, never in place of them)
 
     def fail(name, verdict, msg):
         failures.append(f"{name}: {verdict}: {msg}")
@@ -654,6 +767,10 @@ def main(argv=None):
         notes.append((kind, name, msg))
         print(f"  NOTE      {kind:<22} {name}: {msg}")
 
+    def finding(kind, name, msg):
+        findings.append((kind, name, msg))
+        print(f"  FINDING   {kind:<22} {name}: {msg}")
+
     def load(p):
         try:
             return json.loads(p.read_text())
@@ -661,18 +778,22 @@ def main(argv=None):
             fail(p.name, "structural-invalid", f"not valid JSON ({str(e)[:60]})")
             return None
 
-    steps = []
-    for p in sorted(ex.glob("step-*.dec.json")):
+    members = []            # every chain member: (path, doc, kind) with kind in CHAIN_KINDS, in chain order
+    for p in sorted(ex.glob("*.dec.json")):
+        if p.name == "run.dec.json":
+            continue
         c = load(p)
         if c is None:
             continue
-        errs = list(validator.iter_errors(c))
-        if errs or not isinstance(c, dict) or "kind" in c:
+        kind = member_kind(c)
+        errs = list(validator.iter_errors(c)) if isinstance(c, dict) else []
+        if errs or kind is None:
             e = errs[0] if errs else None
             fail(p.name, "structural-invalid",
-                 f"schema: {e.json_path}: {e.message[:100]}" if e else "not a step certificate")
+                 f"schema: {e.json_path}: {e.message[:100]}" if e else
+                 f"not a chain member (kind {c.get('kind')!r} is not a step certificate, authorization or completion evidence)")
             continue
-        steps.append((p, c))
+        members.append((p, c, kind))
     run_path = ex / "run.dec.json"
     if not run_path.exists():
         print(f"  FAILED    structural-invalid     run.dec.json: not found in {ex}")
@@ -684,46 +805,53 @@ def main(argv=None):
         fail("run.dec.json", "structural-invalid",
              f"schema: {errs[0].json_path}: {errs[0].message[:100]}" if errs else "not a run certificate")
         run = None
-    steps.sort(key=lambda t: t[1]["chain"]["position"])
-    print(f"verifying {ex} ({len(steps)} step certificate(s) + run certificate); keys: {key_source}")
+    members.sort(key=lambda t: t[1]["chain"]["position"])
+    steps = [(p, c) for p, c, k in members if k == "step"]
+    evidence = [(p, c, k) for p, c, k in members if k != "step"]
+    print(f"verifying {ex} ({len(steps)} step certificate(s)"
+          + (f" + {len(evidence)} evidence artifact(s)" if evidence else "") + f" + run certificate); keys: {key_source}")
 
-    # ---- 1. structural + 2. signatures + chain ----
-    for p, c in steps:
+    # ---- 1. structural + 2. signatures + chain (every member, whatever its kind) ----
+    for p, c, k in members:
         if c["dec_version"] != CURRENT_DEC_VERSION:
             print(f"  WARNING   dec_version {c['dec_version']:<11} {p.name}: accepted; verified under v0.1 rules (no flow binding)")
     if run is not None and run["dec_version"] != CURRENT_DEC_VERSION:
         print(f"  WARNING   dec_version {run['dec_version']:<11} run.dec.json: accepted; verified under v0.1 rules (no flow binding)")
 
     prev = "genesis"
-    for i, (p, c) in enumerate(steps, 1):
+    signed_ok = {}          # file name -> True when the member's signature verified against its issuer class
+    for i, (p, c, k) in enumerate(members, 1):
         if c["chain"]["position"] != i:
             fail(p.name, "chain-broken", f"chain.position {c['chain']['position']} is not contiguous (expected {i})")
         if c["chain"]["prev"] != prev:
             fail(p.name, "chain-broken", f"chain.prev mismatch (expected {prev[:23]}…)")
-        if c["subject"]["class"] in ("ND1", "ND2", "ND3") and "model" not in c["environment"]:
+        if k == "step" and c["subject"]["class"] in ("ND1", "ND2", "ND3") and "model" not in c["environment"]:
             fail(p.name, "structural-invalid", f"class {c['subject']['class']} requires environment.model")
-        key, why = resolve(c)
+        key, why = resolve(c, ISSUER_CLASS[k])
         if key is None:
             fail(p.name, "signature-invalid", why)
         elif not verify_signature(c, key):
             fail(p.name, "signature-invalid", "signature invalid")
+        else:
+            signed_ok[p.name] = True
         prev = cert_digest(c)
 
     if run is not None:
-        rkey, rwhy = resolve(run)
+        rkey, rwhy = resolve(run, "keys")
         if rkey is None:
             fail("run.dec.json", "signature-invalid", rwhy)
         elif not verify_signature(run, rkey):
             fail("run.dec.json", "signature-invalid", "signature invalid")
         if run["head"] != prev:
-            fail("run.dec.json", "chain-broken", "head does not match final step digest")
+            fail("run.dec.json", "chain-broken", "head does not match the final chain member's digest")
         manifest = run["manifest"]["steps"]
         if len(manifest) != len(steps):
-            fail("run.dec.json", "chain-broken", f"manifest lists {len(manifest)} step(s); {len(steps)} certificate(s) loaded")
+            fail("run.dec.json", "chain-broken", f"manifest lists {len(manifest)} step(s); {len(steps)} step certificate(s) loaded")
         for m, (p, c) in zip(manifest, steps):
             if m["cert_digest"] != cert_digest(c) or m["step_id"] != c["subject"]["step_id"] \
                     or m["class"] != c["subject"]["class"]:
                 fail("run.dec.json", "chain-broken", f"manifest entry mismatch for {m['step_id']}")
+        for p, c, k in members:
             if c["subject"]["run_id"] != run["subject"]["run_id"]:
                 fail(p.name, "chain-broken",
                      f"subject.run_id '{c['subject']['run_id']}' != run certificate run_id '{run['subject']['run_id']}'")
@@ -868,18 +996,81 @@ def main(argv=None):
         if "flow" in c["subject"]:
             f = c["subject"]["flow"]
             flow_txt = f"  flow={f['id']}@{f['version']}/{f['step']}"
-        print(f"  {verdict:<18} {sid}  class={klass}  method={c['method']['ref']}@{c['method']['version']}{flow_txt}")
+        attempt_txt = f"  attempt={c['subject']['attempt_id']}" if "attempt_id" in c["subject"] else ""
+        print(f"  {verdict:<18} {sid}  class={klass}  method={c['method']['ref']}@{c['method']['version']}{flow_txt}{attempt_txt}")
+    for p, c, k in evidence:
+        if p.name in verdicts:
+            continue
+        s_ = c["subject"]
+        if k == "completion":
+            print(f"  completion         {s_['step_id']}  status={c['status']}  attempt={s_.get('attempt_id', '-')}"
+                  f"  {p.name}" + ("  external_ref committed" if "external_ref_commitment" in c else ""))
 
     print(f"flow binding (step 1b): {binding_summary}")
 
+    # ---- 1d. effect evidence (spec/01 "Verification step 1d") ----
+    flow_doc = resolved_flow[1] if resolved_flow is not None else None
+
+    def declared(c):
+        f = c["subject"].get("flow")
+        return declared_step(flow_doc, f["step"]) if (flow_doc is not None and f) else None
+
+    completions = [(p, c) for p, c, k in members if k == "completion"]
+    by_pos = {c["chain"]["position"]: (p, c, k) for p, c, k in members}
+    named_by_evidence = {c["subject"]["step_id"] for p, c, k in members if k != "step"}
+    effect_steps = []
+    for p, c in steps:
+        decl = declared(c)
+        if "idempotency_key_commitment" in c["subject"] or (decl is not None and decl.get("effect") is True) \
+                or c["subject"]["step_id"] in named_by_evidence:
+            effect_steps.append((p, c))
+    effect_summary = "no effect step in this run (step 1d not applicable)"
+    if effect_steps:
+        parts = []
+        # (d) completion and attempts (binding B10 second half, B17)
+        for p, c in effect_steps:
+            sid, key, attempt = effect_ident(c)
+            pos = c["chain"]["position"]
+            mine = [(q, d) for q, d in completions if effect_ident(d) == (sid, key, attempt) and d["chain"]["position"] > pos]
+            entry = None
+            if run is not None:
+                for m, (q, d) in zip(run["manifest"]["steps"], steps):
+                    if q == p:
+                        entry = m
+            if not mine and not (entry and "completion" in entry):
+                note("completion-missing", p.name,
+                     f"effect step {sid}" + (f" attempt {attempt}" if attempt else "") +
+                     " has no completion evidence after it and the manifest entry carries no completion: none")
+            elif entry and "completion" in entry and mine:
+                fail("run.dec.json", "chain-broken",
+                     f"manifest entry {sid} records completion: none although completion evidence follows the "
+                     f"certificate ({mine[0][0].name})")
+            if attempt is not None and attempt > 1:
+                prior = [d for q, d in completions if effect_ident(d) == (sid, key, attempt - 1) and d["chain"]["position"] < pos]
+                good = [d for d in prior if d["status"] in COMPLETION_OK_FOR_RETRY]
+                if not good:
+                    seen = ", ".join(sorted({d["status"] for d in prior})) or "none"
+                    finding("retry-without-reconciliation", p.name,
+                            f"attempt {attempt} of {sid} is not preceded by a completion for attempt {attempt - 1} with "
+                            f"status failed | reconciled (binding B17; completions seen for attempt {attempt - 1}: {seen})")
+        parts.append(f"(d) completion/attempts checked on {len(effect_steps)} effect step(s)")
+        effect_summary = "; ".join(parts)
+    print(f"effect evidence (step 1d): {effect_summary}")
+
     # ---- 5. verdict ----
     rc = 0
+    run_id = run["subject"]["run_id"] if run is not None else "?"
+    found = f"{len(findings)} finding(s) from steps 1c/1d: " + ", ".join(sorted({k for k, _, _ in findings}))
     if failures:
         weakest = min(verdicts.values(), key=VERDICT_ORDER.index)
-        print(f"\nRUN VERDICT: FAILED ({len(failures)} finding(s); weakest step verdict: {weakest})")
+        print(f"\nRUN VERDICT: FAILED ({len(failures)} finding(s); weakest step verdict: {weakest})"
+              + (f"; also {found}" if findings else ""))
         rc = 1
+    elif findings:
+        print(f"\nRUN VERDICT: NOT CLEAN — evidence verified (run {run_id}, {len(steps)} steps, chain intact, "
+              f"all signatures valid); {found}")
+        rc = EXIT_FINDINGS
     else:
-        run_id = run["subject"]["run_id"] if run is not None else "?"
         print(f"\nRUN VERDICT: verified — run {run_id}, {len(steps)} steps, chain intact, all signatures valid")
 
     # ---- conformance reading: after, and apart from, the evidence verdict ----
@@ -893,8 +1084,9 @@ def main(argv=None):
         else:
             fpath, fdoc = resolved_flow
             man = run["manifest"]
-            realized = [{"step_id": m["step_id"], "flow_step": m.get("flow_step"), "via": m.get("via")}
-                        for m in man["steps"]]
+            realized = [{"step_id": m["step_id"], "flow_step": m.get("flow_step"), "via": m.get("via"),
+                         "key": c["subject"].get("idempotency_key_commitment"), "attempt": c["subject"].get("attempt_id")}
+                        for m, (p, c) in zip(man["steps"], steps)]
             result = conformance_reading(fdoc, realized, outcome=man.get("outcome"), termination=man.get("termination"))
             print(f"  flow:     {rf['id']}@{rf['version']}  ({fpath})")
             print(f"  realized: {realized_text(result)}")

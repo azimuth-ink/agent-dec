@@ -24,6 +24,11 @@ Exercises spec/02-issuing-authority.md end-to-end in a temp directory:
        verifier resolves the registry from the bundle alone
      - (D11) closure records outcome, termination (+ terminated_at) and per-step
        via; an outcome the flow does not declare is REFUSED (outcome-undeclared)
+     - (H4) completion evidence is chained after an effect step; attempt 2
+       after an `unknown` completion is REFUSED (retry-without-reconciliation)
+       until a `reconciled` completion exists; closing over a missing
+       completion is REFUSED (completion-missing); the effect run verifies
+       with the chain head on the completion
   5. rotate; issue a second run under key 2; both runs verify
      (retired key valid inside its window)
   6. revoke key 1; run 1 now FAILS verification, run 2 still verifies
@@ -157,6 +162,20 @@ def issue_quote_run(auth: Authority, trace_id: str, out_dir: pathlib.Path, s3_cl
     return run
 
 
+def _close_missing(auth, eff_dir, key):
+    """A second effect step with no completion makes closure refuse (then the
+    step is completed so the demo can close the run)."""
+    issue(auth, eff_dir, "r-effect", "s7", "ND0", method("notification-envelope-1.0.0"),
+          {"customer_ref": "c-2", "document_id": "d-2"}, {"envelope": {"to": "c-2", "document_id": "d-2", "channel": "email"}},
+          DET_ENV, REPLAY, effect=True, idempotency_key=salted_commitment("k2")[0]["commitment"], attempt=1)
+    try:
+        auth.issue_run("r-effect", "demo/1")
+    finally:
+        c = auth.complete_step("r-effect", "s7", status="completed", outputs_commitment=salted_commitment({"ok": True})[0],
+                               idempotency_key=auth._members("r-effect")[-1]["subject"]["idempotency_key_commitment"], attempt=1)
+        (eff_dir / "completion-s7.dec.json").write_text(json.dumps(c, indent=2, sort_keys=True))
+
+
 def main():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="dec-authority-demo-"))
     try:
@@ -239,6 +258,33 @@ def main():
         expect("downgraded run verifies; verifier reports NOTE class-downgrade for s4 and nothing for ND1 s3",
                rc == 0 and "class-downgrade" in out and "step-s4.dec.json: declared ND0, issued ND2" in out
                and "verified-attested  s3  class=ND1" in out and "FAILED" not in out)
+
+        # 4b (H4): completion evidence and attempts — complete_step chains a completion after an effect step;
+        #          attempt 2 after an `unknown` completion is REFUSED until a `reconciled` completion exists
+        key = salted_commitment("quote-issue:demo:s6:notify")[0]["commitment"]
+        eff_dir = tmp / "runE"; eff_dir.mkdir()
+        issue(auth, eff_dir, "r-effect", "s6", "ND0", method("notification-envelope-1.0.0"),
+              {"customer_ref": "c-1", "document_id": "d-1"}, {"envelope": {"to": "c-1", "document_id": "d-1", "channel": "email"}},
+              DET_ENV, REPLAY, effect=True, idempotency_key=key, attempt=1)
+        comp = auth.complete_step("r-effect", "s6", status="unknown", outputs_commitment=salted_commitment({"error": "timeout"})[0],
+                                  idempotency_key=key, attempt=1)
+        (eff_dir / "completion-s6.dec.json").write_text(json.dumps(comp, indent=2, sort_keys=True))
+        expect("completion evidence chained after the effect step (kind completion, position 2, status unknown)",
+               comp["kind"] == "completion" and comp["chain"]["position"] == 2 and comp["status"] == "unknown")
+        refused("s6 attempt 2 after an unknown completion (B17)", "retry-without-reconciliation", lambda: auth.issue_step(
+            "r-effect", "s6", "ND0", method("notification-envelope-1.0.0"), salted_commitment({"a": 1})[0],
+            salted_commitment({"b": 2})[0], DET_ENV, REPLAY, effect=True, idempotency_key=key, attempt=2))
+        rec = auth.complete_step("r-effect", "s6", status="reconciled", outputs_commitment=salted_commitment({"delivered": True})[0],
+                                 external_ref=salted_commitment({"message_id": "m-1"})[0]["commitment"], idempotency_key=key, attempt=1)
+        (eff_dir / "completion-s6.reconciled.dec.json").write_text(json.dumps(rec, indent=2, sort_keys=True))
+        refused("closing the run with an effect step whose completion is missing", "completion-missing",
+                lambda: _close_missing(auth, eff_dir, key))
+        run_e = auth.issue_run("r-effect", "demo/1", outcome="allow", termination="completed")
+        (eff_dir / "run.dec.json").write_text(json.dumps(run_e, indent=2, sort_keys=True))
+        rc, out = verify(eff_dir, bundle)
+        expect("effect run verifies: chain crosses kinds (head = reconciled completion); no finding",
+               rc == 0 and run_e["head"] != run_e["manifest"]["steps"][-1]["cert_digest"] and "FINDING" not in out
+               and "status=reconciled" in out)
 
         # 5: rotate, issue run B under k2, both verify
         k2 = store.rotate()

@@ -2,10 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://azimuth.ink/schemas/dec/v0.2/dec.schema.json",
   "title": "Deterministic Execution Certificate v0.2",
-  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading). Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
+  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading); artifact kind completion (completion evidence after an effect step; status completed | failed | unknown | reconciled), subject.idempotency_key_commitment and subject.attempt_id on step certificates, manifest.steps[].completion {status: none, reason} (bindings B10, B17). A document validates as exactly one of stepCertificate | runCertificate | completionEvidence. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
   "oneOf": [
     { "$ref": "#/$defs/stepCertificate" },
-    { "$ref": "#/$defs/runCertificate" }
+    { "$ref": "#/$defs/runCertificate" },
+    { "$ref": "#/$defs/completionEvidence" }
   ],
   "$defs": {
     "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
@@ -86,6 +87,18 @@
         "value": { "type": "string", "contentEncoding": "base64", "minLength": 1 }
       }
     },
+    "chainLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["position", "prev"],
+      "properties": {
+        "position": { "type": "integer", "minimum": 1 },
+        "prev": {
+          "oneOf": [ { "$ref": "#/$defs/sha256" }, { "const": "genesis" } ],
+          "description": "sha256 digest of the canonical SIGNED predecessor chain member (of any kind); 'genesis' for position 1."
+        }
+      }
+    },
     "commitment": {
       "type": "object",
       "additionalProperties": false,
@@ -110,8 +123,11 @@
             "step_id": { "$ref": "#/$defs/stepId" },
             "class": { "$ref": "#/$defs/ndClass" },
             "flow": { "$ref": "#/$defs/stepFlowBinding" },
-            "trace_id": { "$ref": "#/$defs/traceId" }
-          }
+            "trace_id": { "$ref": "#/$defs/traceId" },
+            "idempotency_key_commitment": { "$ref": "#/$defs/sha256", "description": "Effect steps (revision 2026-10-11): salted-jcs-sha256 commitment to the idempotency key under which the external system deduplicates the action; the same value on the step's authorization and completion evidence (binding B10)." },
+            "attempt_id": { "type": "integer", "minimum": 1, "description": "Effect steps: the attempt counter under that key, starting at 1; present iff idempotency_key_commitment is." }
+          },
+          "dependentRequired": { "attempt_id": ["idempotency_key_commitment"], "idempotency_key_commitment": ["attempt_id"] }
         },
         "method": {
           "type": "object",
@@ -164,18 +180,7 @@
           },
           "description": "Level-appropriate evidence: ND0 replay_recipe {runtime_constraints, replay: bit|tolerance}; ND1 selection_record {candidate_set_digest, selection_commitment}; ND2/ND3 conformance_report {contract, suite_digest, probes:{runs, agreement}, freshness}."
         },
-        "chain": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["position", "prev"],
-          "properties": {
-            "position": { "type": "integer", "minimum": 1 },
-            "prev": {
-              "oneOf": [ { "$ref": "#/$defs/sha256" }, { "const": "genesis" } ],
-              "description": "sha256 digest of the canonical SIGNED predecessor certificate; 'genesis' for position 1."
-            }
-          }
-        },
+        "chain": { "$ref": "#/$defs/chainLink" },
         "issuer": { "$ref": "#/$defs/issuer" },
         "issued_at": { "$ref": "#/$defs/rfc3339" },
         "expires_at": { "$ref": "#/$defs/rfc3339" },
@@ -184,9 +189,46 @@
       "if": { "properties": { "dec_version": { "const": "0.1" } }, "required": ["dec_version"] },
       "then": {
         "properties": {
-          "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] } ] } }
+          "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] }, { "required": ["idempotency_key_commitment"] }, { "required": ["attempt_id"] } ] } }
         }
       }
+    },
+    "completionStatus": {
+      "enum": ["completed", "failed", "unknown", "reconciled"],
+      "description": "completed | failed: what the step reported; unknown: an ambiguous result (timeout, lost response — a timeout is not evidence that a write failed); reconciled: the result the external system reported when queried afterwards for the same idempotency key (binding B17: required before any retry after unknown)."
+    },
+    "evidenceSubject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "step_id"],
+      "properties": {
+        "run_id": { "$ref": "#/$defs/runId" },
+        "step_id": { "$ref": "#/$defs/stepId", "description": "The effect step this evidence is about." },
+        "flow": { "$ref": "#/$defs/stepFlowBinding" },
+        "trace_id": { "$ref": "#/$defs/traceId" },
+        "idempotency_key_commitment": { "$ref": "#/$defs/sha256", "description": "Equals the effect step certificate's (binding B10)." },
+        "attempt_id": { "type": "integer", "minimum": 1, "description": "Equals the effect step certificate's (binding B10); present iff idempotency_key_commitment is." }
+      },
+      "dependentRequired": { "attempt_id": ["idempotency_key_commitment"], "idempotency_key_commitment": ["attempt_id"] },
+      "description": "The subject of an evidence artifact around an effect step: as for a step certificate, without class."
+    },
+    "completionEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dec_version", "kind", "subject", "status", "outputs", "chain", "issuer", "issued_at", "signature"],
+      "properties": {
+        "dec_version": { "const": "0.2", "description": "Completion evidence exists as of the revision of 2026-10-11 within v0.2; a v0.1 document cannot be one." },
+        "kind": { "const": "completion" },
+        "subject": { "$ref": "#/$defs/evidenceSubject" },
+        "status": { "$ref": "#/$defs/completionStatus" },
+        "outputs": { "$ref": "#/$defs/commitment", "description": "Commitment to what the step (or, for reconciled, the external query) reported." },
+        "external_ref_commitment": { "$ref": "#/$defs/sha256", "description": "Commitment to the reference the external system returned (message id, transaction id)." },
+        "chain": { "$ref": "#/$defs/chainLink" },
+        "issuer": { "$ref": "#/$defs/issuer" },
+        "issued_at": { "$ref": "#/$defs/rfc3339" },
+        "signature": { "$ref": "#/$defs/signature" }
+      },
+      "description": "Completion evidence (revision 2026-10-11): issued after an effect step by the issuing authority, chained like a step certificate (same chain.position / chain.prev / sign-then-digest rule; not listed in manifest.steps[]). Records what the step reported and, when reconciled, what the external system reported; it does not prove the external effect occurred."
     },
     "runCertificate": {
       "type": "object",
@@ -226,14 +268,24 @@
                   "class": { "$ref": "#/$defs/ndClass", "description": "The canonical class field; no nd_class mirror exists." },
                   "cert_digest": { "$ref": "#/$defs/sha256" },
                   "flow_step": { "$ref": "#/$defs/stepId", "description": "Present iff the step certificate with this cert_digest carries subject.flow, and then equals its subject.flow.step (FB3). An entry without it inside a flow-bound run is a step that ran outside the declaration (conformance reading)." },
-                  "via": { "$ref": "#/$defs/via" }
+                  "via": { "$ref": "#/$defs/via" },
+                  "completion": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["status", "reason"],
+                    "properties": {
+                      "status": { "const": "none" },
+                      "reason": { "type": "string", "minLength": 1, "maxLength": 512 }
+                    },
+                    "description": "On an effect step's entry: the authority closed the run without completion evidence for this step and says why (binding B10's explicit alternative); never used when completion evidence exists."
+                  }
                 }
               },
               "description": "The realized step DAG in chain order (binding B6): step certificates only; evidence artifacts are covered by the chain arithmetic without appearing here."
             }
           }
         },
-        "head": { "$ref": "#/$defs/sha256", "description": "Digest of the final step certificate (chain head)." },
+        "head": { "$ref": "#/$defs/sha256", "description": "Digest of the final chain member, whatever its kind (chain head): a step certificate, or an evidence artifact chained after the last step." },
         "time_bounds": {
           "type": "object",
           "additionalProperties": false,
@@ -261,7 +313,7 @@
           "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] } ] } },
           "manifest": {
             "not": { "anyOf": [ { "required": ["outcome"] }, { "required": ["termination"] }, { "required": ["terminated_at"] } ] },
-            "properties": { "steps": { "items": { "not": { "anyOf": [ { "required": ["flow_step"] }, { "required": ["via"] } ] } } } }
+            "properties": { "steps": { "items": { "not": { "anyOf": [ { "required": ["flow_step"] }, { "required": ["via"] }, { "required": ["completion"] } ] } } } }
           }
         }
       }

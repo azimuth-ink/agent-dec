@@ -23,6 +23,14 @@ Policy gate (spec/02 "Policy gate at issuance"):
       no nd_class is unconstrained by the declaration.
   2e. trace binding — trace_id is copied into subject.trace_id; run_id
       defaults to it unless the caller declared an explicit run id.
+  2i. completion and attempts (revision 2026-10-11) — complete_step() chains
+      completion evidence (status completed | failed | unknown | reconciled)
+      after an effect step's certificate; a certificate for attempt n+1 is
+      refused unless attempt n's completion is failed | reconciled
+      (`retry-without-reconciliation`), and an attempt beyond the declared
+      attempts.max is refused (`attempts-exceeded`). Closure writes
+      completion: {status: none, reason} for an effect step with no
+      completion, or refuses (`completion-missing`).
 
 Run closure copies flow_step into every bound manifest entry and the flow
 identity / trace id into the run subject; it refuses when bound step
@@ -90,6 +98,7 @@ TRUST_FORMAT = "dec-trust/0.2"
 ND_ORDER = {"ND0": 0, "ND1": 1, "ND2": 2, "ND3": 3}   # lower index = more deterministic
 REPLAYABLE = ("ND0", "ND1")
 TERMINATIONS = ("completed", "failed", "cancelled", "expired")
+COMPLETION_STATUSES = ("completed", "failed", "unknown", "reconciled")
 DEFAULT_OUTCOMES = ("allow", "block", "clarify", "review", "error")   # flow.spec default when spec.outcomes is absent
 
 
@@ -120,7 +129,8 @@ class PolicyError(Exception):
     """Raised when the issuance policy gate refuses to sign. `reason` is the
     machine-readable refusal reason (nd0-unregistered | model-missing |
     flow-not-found | method-digest | class-upgrade | schema | run-binding |
-    outcome-undeclared)."""
+    outcome-undeclared | retry-without-reconciliation | attempts-exceeded |
+    completion-unmatched | completion-missing)."""
 
     def __init__(self, reason: str, detail: str):
         super().__init__(f"{reason}: {detail}")
@@ -344,16 +354,17 @@ class Authority:
 
     # -- policy gate: level rules + schema (spec/02 item 2) --
     def _gate(self, cert: dict):
-        klass = cert["subject"]["class"]
-        if klass in ("ND1", "ND2", "ND3") and "model" not in cert["environment"]:
-            raise PolicyError("model-missing", f"{klass} requires environment.model")
-        if klass == "ND0":
-            entry = self.registry.get(cert["method"]["digest"])
-            if not entry or not str(entry.get("profile", "")).startswith("det-runtime"):
-                raise PolicyError(
-                    "nd0-unregistered",
-                    "ND0 refused: method digest not registered to a det-runtime profile "
-                    f"({cert['method']['ref']}@{cert['method']['version']})")
+        if "kind" not in cert:                       # level rules apply to step certificates
+            klass = cert["subject"]["class"]
+            if klass in ("ND1", "ND2", "ND3") and "model" not in cert["environment"]:
+                raise PolicyError("model-missing", f"{klass} requires environment.model")
+            if klass == "ND0":
+                entry = self.registry.get(cert["method"]["digest"])
+                if not entry or not str(entry.get("profile", "")).startswith("det-runtime"):
+                    raise PolicyError(
+                        "nd0-unregistered",
+                        "ND0 refused: method digest not registered to a det-runtime profile "
+                        f"({cert['method']['ref']}@{cert['method']['version']})")
         probe = copy.deepcopy(cert)
         probe["signature"] = _PLACEHOLDER_SIG
         errs = sorted(_VALIDATOR.iter_errors(probe), key=lambda e: e.json_path)
@@ -411,28 +422,85 @@ class Authority:
         return cert
 
     # -- issuance API (spec/01 Adapters: the v0.1 call shape remains valid) --
+    # -- chain state helpers (members of every kind, in chain order) --
+    def _members(self, run_id) -> list:
+        return self._chains.get(run_id, (1, "genesis", []))[2]
+
+    def _append(self, run_id, member: dict) -> str:
+        position, prev, members = self._chains.get(run_id, (1, "genesis", []))
+        digest = cert_digest(member)
+        self._chains[run_id] = (position + 1, digest, members + [member])
+        return digest
+
+    @staticmethod
+    def _ident(member: dict) -> tuple:
+        s = member["subject"]
+        return s["step_id"], s.get("idempotency_key_commitment"), s.get("attempt_id")
+
+    def _effect_subject(self, subject: dict, effect, idempotency_key, attempt, declared_step):
+        """Copy the effect-step fields into a subject (revision 2026-10-11,
+        spec/01 Subject block): returns (is_effect, attempts.max | None)."""
+        is_effect = bool(effect) or bool(declared_step and declared_step.get("effect") is True) \
+            or idempotency_key is not None
+        if idempotency_key is not None:
+            subject["idempotency_key_commitment"] = idempotency_key
+            subject["attempt_id"] = 1 if attempt is None else int(attempt)
+        elif attempt is not None:
+            raise PolicyError("schema", "attempt requires idempotency_key (present iff the key is)")
+        attempts = declared_step.get("attempts") if declared_step and isinstance(declared_step.get("attempts"), dict) else None
+        return is_effect, (attempts.get("max") if attempts else None)
+
+    # -- policy gate: completion and attempts (spec/02 item 2i) --
+    def _gate_attempts(self, run_id, subject: dict, attempts_max):
+        sid, key, attempt = self._ident({"subject": subject})
+        if attempt is None:
+            return
+        if isinstance(attempts_max, int) and attempt > attempts_max:
+            raise PolicyError("attempts-exceeded",
+                              f"attempt {attempt} of {sid} exceeds the declared attempts.max {attempts_max} "
+                              "(the runtime follows the declared on_exceed)")
+        if attempt > 1:
+            prior = [m for m in self._members(run_id) if m.get("kind") == "completion"
+                     and self._ident(m) == (sid, key, attempt - 1)]
+            if not any(m["status"] in ("failed", "reconciled") for m in prior):
+                seen = ", ".join(sorted({m["status"] for m in prior})) or "none"
+                raise PolicyError("retry-without-reconciliation",
+                                  f"attempt {attempt} of {sid} needs attempt {attempt - 1}'s completion with status "
+                                  f"failed | reconciled in the chain (binding B17; seen: {seen})")
+
+    # -- issuance API (spec/01 Adapters: the v0.1 call shape remains valid) --
     def issue_step(self, run_id, step_id, klass, method, inputs_commitment,
                    outputs_commitment, environment, evidence, *,
-                   flow=None, trace_id=None, reason=None) -> dict:
+                   flow=None, trace_id=None, reason=None,
+                   effect=None, idempotency_key=None, attempt=None) -> dict:
         """`flow={id, version, step}` and `trace_id` are the v0.2 optional
         bindings. With `flow`, `step_id` may be None (set from flow.step) and
         must otherwise equal it. With `trace_id`, `run_id` may be None (then
         run_id = trace_id); a run_id that differs is an explicit run id and
-        both are recorded. `reason` is recorded with a class_downgrade note."""
+        both are recorded. `reason` is recorded with a class_downgrade note.
+        Revision 2026-10-11, each optional: `effect=True` marks an effect step
+        (also inferred from the declared step's `effect: true`);
+        `idempotency_key` (a commitment) and `attempt` (default 1) are the
+        effect-step subject fields; gate 2i refuses attempt n+1 unless
+        attempt n's completion is failed | reconciled, and an attempt beyond
+        the declared attempts.max."""
         if trace_id is not None and run_id is None:
             run_id = trace_id                                                      # 2e
         if run_id is None:
             raise PolicyError("schema", "run_id is required (or pass trace_id)")
         subject = {"run_id": run_id, "step_id": step_id, "class": klass}
-        declaration = downgrade = None
+        declaration = downgrade = declared = None
         try:
             if flow is not None:
-                _, declaration, downgrade = self._gate_flow(run_id, step_id, klass, method, flow)   # 2b-2d
+                declared, declaration, downgrade = self._gate_flow(run_id, step_id, klass, method, flow)   # 2b-2d
                 subject["step_id"] = flow["step"]
                 subject["flow"] = {"id": flow["id"], "version": str(flow["version"]), "step": flow["step"]}
             if trace_id is not None:
                 subject["trace_id"] = trace_id                                                     # 2e
-            position, prev, certs = self._chains.get(run_id, (1, "genesis", []))
+            is_effect, attempts_max = self._effect_subject(subject, effect, idempotency_key, attempt, declared)
+            if is_effect:
+                self._gate_attempts(run_id, subject, attempts_max)                                  # 2i
+            position, prev, _ = self._chains.get(run_id, (1, "genesis", []))
             cert = {
                 "dec_version": DEC_VERSION,
                 "subject": subject,
@@ -446,21 +514,68 @@ class Authority:
             self.store.log("refused", run_id=run_id, step_id=subject["step_id"], reason=e.reason,
                            detail=e.detail)
             raise
-        digest = cert_digest(cert)
-        self._chains[run_id] = (position + 1, digest, certs + [cert])
+        digest = self._append(run_id, cert)
         rec = {"run_id": run_id, "step_id": subject["step_id"], "class": klass,
                "position": position, "cert_digest": digest}
         if flow is not None:
             rec["flow"] = subject["flow"]
             rec["declaration"] = declaration
+        if "idempotency_key_commitment" in subject:
+            rec["attempt_id"] = subject["attempt_id"]
         self.store.log("issued", **rec)
         if downgrade is not None:
             downgrade["reason"] = reason or "issued class is less deterministic than declared"
             self.store.log("class_downgrade", **downgrade)
         return cert
 
+    def complete_step(self, run_id, step_id, *, status, outputs_commitment, external_ref=None,
+                      flow=None, trace_id=None, idempotency_key=None, attempt=None) -> dict:
+        """Issue completion evidence (kind: completion) after an effect step,
+        from the hosting component's report (`status` completed | failed |
+        unknown) or, on a later query by the same idempotency key, the
+        external system's answer (`reconciled`). Chained like a step
+        certificate and signed by this authority's key; the step certificate
+        for the same (step, key, attempt) must precede it in the chain."""
+        if trace_id is not None and run_id is None:
+            run_id = trace_id
+        if run_id is None:
+            raise PolicyError("schema", "run_id is required (or pass trace_id)")
+        subject = {"run_id": run_id, "step_id": step_id}
+        try:
+            if flow is not None:
+                if step_id is not None and step_id != flow["step"]:
+                    raise PolicyError("flow-not-found", f"caller step_id '{step_id}' != subject.flow.step '{flow['step']}'")
+                subject["step_id"] = flow["step"]
+                subject["flow"] = {"id": flow["id"], "version": str(flow["version"]), "step": flow["step"]}
+            if subject["step_id"] is None:
+                raise PolicyError("schema", "step_id is required (or pass flow)")
+            if trace_id is not None:
+                subject["trace_id"] = trace_id
+            self._effect_subject(subject, True, idempotency_key, attempt, None)
+            if status not in COMPLETION_STATUSES:
+                raise PolicyError("schema", f"completion status must be one of {COMPLETION_STATUSES}, not {status!r}")
+            ident = self._ident({"subject": subject})
+            if not any("kind" not in m and self._ident(m) == ident for m in self._members(run_id)):
+                raise PolicyError("completion-unmatched",
+                                  f"no step certificate for {ident[0]}"
+                                  + (f" attempt {ident[2]}" if ident[2] else "") + " precedes this completion in the chain")
+            position, prev, _ = self._chains.get(run_id, (1, "genesis", []))
+            member = {"dec_version": DEC_VERSION, "kind": "completion", "subject": subject,
+                      "status": status, "outputs": outputs_commitment,
+                      "chain": {"position": position, "prev": prev}}
+            if external_ref is not None:
+                member["external_ref_commitment"] = external_ref
+            self._sign(member)
+        except PolicyError as e:
+            self.store.log("refused", run_id=run_id, step_id=subject["step_id"], reason=e.reason, detail=e.detail)
+            raise
+        digest = self._append(run_id, member)
+        self.store.log("completed", run_id=run_id, step_id=subject["step_id"], status=status, position=position,
+                       cert_digest=digest, **({"attempt_id": subject["attempt_id"]} if "attempt_id" in subject else {}))
+        return member
+
     def issue_run(self, run_id, agent_version, *, outcome=None, termination=None, terminated_at=None,
-                  via=None) -> dict:
+                  via=None, completion_none=None) -> dict:
         """Close the run. Revision 2026-10-11 keyword arguments, each optional
         and reported by the runtime: `outcome` (must be a declared outcome of
         the resolved flow for a flow-bound run — else refused
@@ -468,9 +583,14 @@ class Authority:
         expired; `terminated_at` is written beside it, from the runtime's
         report or this authority's clock), `via` ({step_id: primary |
         on_fail}; when a dict is given every manifest entry carries `via`,
-        defaulting to primary). The authority records what the runtime
-        reports; it does not judge whether degrading or stopping was right."""
-        _, head, certs = self._chains[run_id]
+        defaulting to primary); `completion_none` ({step_id: reason}) for
+        every effect step whose chain has no completion evidence — closure
+        is refused (`completion-missing`) when such a step has no reason, so
+        the run is never closed silently over a missing completion. The
+        authority records what the runtime reports; it does not judge
+        whether degrading or stopping was right."""
+        _, head, members = self._chains[run_id]
+        certs = [m for m in members if "kind" not in m]              # manifest.steps[] lists step certificates only
         subject = {"run_id": run_id}
         bound = [c for c in certs if "flow" in c["subject"]]
         resolved = None
@@ -506,6 +626,7 @@ class Authority:
             bad = {k: v for k, v in via.items() if v not in ("primary", "on_fail")}
             if bad:
                 raise PolicyError("schema", f"via must map step ids to primary | on_fail: {bad}")
+        completions = [m for m in members if m.get("kind") == "completion"]
         steps = []
         for c in certs:
             entry = {"step_id": c["subject"]["step_id"], "class": c["subject"]["class"],
@@ -514,6 +635,15 @@ class Authority:
                 entry["flow_step"] = c["subject"]["flow"]["step"]
             if via is not None:
                 entry["via"] = via.get(c["subject"]["step_id"], "primary")
+            if "idempotency_key_commitment" in c["subject"]:               # an effect step: B10's explicit alternative
+                ident = self._ident(c)
+                if not any(self._ident(m) == ident and m["chain"]["position"] > c["chain"]["position"] for m in completions):
+                    reason = (completion_none or {}).get(ident[0])
+                    if not reason:
+                        raise PolicyError("completion-missing",
+                                          f"effect step {ident[0]} attempt {ident[2]} has no completion evidence; pass "
+                                          "completion_none={step_id: reason} (or issue a status: unknown completion) to close")
+                    entry["completion"] = {"status": "none", "reason": reason}
             steps.append(entry)
         manifest["steps"] = steps
         run = {
@@ -521,7 +651,7 @@ class Authority:
             "subject": subject,
             "manifest": manifest,
             "head": head,
-            "time_bounds": {"start": certs[0]["issued_at"], "end": certs[-1]["issued_at"]},
+            "time_bounds": {"start": members[0]["issued_at"], "end": members[-1]["issued_at"]},
         }
         prov = self.store.provider()
         run["issuer"] = {"id": self.store.issuer_id, "key_id": prov.key_id}

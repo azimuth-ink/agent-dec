@@ -122,34 +122,77 @@ def dump(path: pathlib.Path, obj):
     path.write_text(json.dumps(obj, indent=2, sort_keys=True))
 
 
+def step_stem(sid: str, attempt) -> str:
+    """File stem of a step certificate and its disclosure files: `<sid>` for
+    attempt 1 (or no attempt), `<sid>.attempt-<n>` for a retry — the
+    verifier's disclosure lookup follows the same rule."""
+    return sid if attempt in (None, 1) else f"{sid}.attempt-{attempt}"
+
+
+def unique(path: pathlib.Path, *suffixes) -> pathlib.Path:
+    """`path` unless it exists; then `<stem>.<suffix>.dec.json` for the first
+    free suffix (a second completion for one attempt: `.reconciled`)."""
+    if not path.exists():
+        return path
+    base = path.name[:-len(".dec.json")]
+    for sfx in suffixes:
+        cand = path.with_name(f"{base}.{sfx}.dec.json")
+        if not cand.exists():
+            return cand
+    raise SystemExit(f"no free file name for {path}")
+
+
 class RunWriter:
-    """Issues steps through the authority and writes certificate + disclosure
-    files for one run directory."""
+    """Issues steps (and, for effect steps, their evidence) through the
+    authority and writes certificate + disclosure files for one run
+    directory. Every member goes through the policy gate."""
 
     def __init__(self, auth: Authority, out: pathlib.Path):
         self.auth, self.out = auth, out
         self.disclose = out / "disclosure"
         self.disclose.mkdir(parents=True, exist_ok=True)
-        self.certs = []
+        self.certs = []          # step certificates, in chain order
+        self.members = []        # every chain member (step certificates and evidence), with its file name
+
+    def _write(self, member: dict, path: pathlib.Path):
+        dump(path, member)
+        self.members.append((path.name, member))
 
     def step(self, run_id, step_id, klass, method, in_payload, out_payload, environment, evidence,
-             flow=None, trace_id=None):
+             flow=None, trace_id=None, **kw):
+        """`kw`: the revision 2026-10-11 keyword arguments of
+        Authority.issue_step (effect, idempotency_key, attempt, ...)."""
         in_c, in_salt = salted_commitment(in_payload)
         out_c, out_salt = salted_commitment(out_payload)
         cert = self.auth.issue_step(run_id, step_id, klass, method, in_c, out_c, environment, evidence,
-                                    flow=flow, trace_id=trace_id)
-        sid = cert["subject"]["step_id"]
-        dump(self.disclose / f"{sid}-inputs.json", {"payload": in_payload, "salt": in_salt})
-        dump(self.disclose / f"{sid}-outputs.json", {"payload": out_payload, "salt": out_salt})
-        dump(self.out / f"step-{sid}.dec.json", cert)
+                                    flow=flow, trace_id=trace_id, **kw)
+        stem = step_stem(cert["subject"]["step_id"], cert["subject"].get("attempt_id"))
+        dump(self.disclose / f"{stem}-inputs.json", {"payload": in_payload, "salt": in_salt})
+        dump(self.disclose / f"{stem}-outputs.json", {"payload": out_payload, "salt": out_salt})
+        self._write(cert, self.out / f"step-{stem}.dec.json")
         self.certs.append(cert)
         return cert
 
+    def complete(self, run_id, step_id, status, out_payload, external_ref=None, **kw):
+        """Completion evidence after an effect step (H4): `out_payload` is
+        committed (salted); `external_ref`, when given, is committed as
+        external_ref_commitment. The payloads are not written as disclosure
+        files — the reference verifier does not open completion commitments."""
+        out_c, _ = salted_commitment(out_payload)
+        ext_c = salted_commitment(external_ref)[0]["commitment"] if external_ref is not None else None
+        member = self.auth.complete_step(run_id, step_id, status=status, outputs_commitment=out_c,
+                                         external_ref=ext_c, **kw)
+        stem = step_stem(member["subject"]["step_id"], member["subject"].get("attempt_id"))
+        self._write(member, unique(self.out / f"completion-{stem}.dec.json", status, str(member["chain"]["position"])))
+        return member
+
     def close(self, run_id, agent_version, **closure):
         """`closure`: the revision 2026-10-11 keyword arguments of
-        Authority.issue_run (outcome, termination, terminated_at, via)."""
+        Authority.issue_run (outcome, termination, terminated_at, via,
+        completion_none)."""
         run = self.auth.issue_run(run_id, agent_version, **closure)
         dump(self.out / "run.dec.json", run)
+        self.run = run
         return run
 
 
@@ -219,12 +262,65 @@ def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path
             "template": "quote-document.v1"},
            {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."},
            GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id)
-    # s6 — runtime-assigned ND0: notification-envelope composition (undeclared); the send itself is outside
-    #      the committed input->output boundary and the certificate claims nothing about it
-    nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
-        {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}})
+    # s6 — runtime-assigned ND0: notification-envelope composition (undeclared class); the flow declares it an
+    #      effect step, so its certificate carries the idempotency key commitment and attempt counter (H4) and
+    #      is followed by completion evidence recording what the step reported — never that the customer
+    #      received anything
+    s6_key = idempotency_key(trace_id, "s6")
+    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"),
+           {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
+           {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}},
+           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=s6_key, attempt=1)
+    w.complete(None, None, "completed", {"delivered": True, "channel": "email"},
+               external_ref={"message_id": "msg-" + secrets.token_hex(6)},
+               flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
-    return trace_id, w.certs, run
+    return trace_id, w.certs, run, w
+
+
+def idempotency_key(trace_id: str, step: str) -> str:
+    """The salted commitment to the idempotency key under which the external
+    system deduplicates the action (the key itself is never in a certificate)."""
+    return salted_commitment(f"{FLOW_ID}:{trace_id}:{step}:notify")[0]["commitment"]
+
+
+def reconciled_variant(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
+    """Variant (H4): s6's attempt 1 completes `unknown` (the send timed out —
+    a timeout is not evidence that a write failed), the external system is
+    queried by the same idempotency key and a `reconciled` completion
+    records its answer (the message was sent), and attempt 2 never runs. The
+    run closes `allow` / `completed`."""
+    w = RunWriter(auth, out)
+    trace_id = secrets.token_hex(16)
+    common_steps(w, trace_id, methods_dir)
+    s6_key = idempotency_key(trace_id, "s6")
+    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"),
+           {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
+           {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}},
+           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=s6_key, attempt=1)
+    w.complete(None, None, "unknown", {"error": "timeout", "elapsed_ms": 30000},
+               flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
+    w.complete(None, None, "reconciled", {"delivered": True, "channel": "email", "queried": "by idempotency key"},
+               external_ref={"message_id": "msg-" + secrets.token_hex(6)},
+               flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run, w
+
+
+def common_steps(w: RunWriter, trace_id: str, methods_dir: pathlib.Path):
+    """s1-s5 of the flow-bound run as the variants share them (s5 succeeds)."""
+    def nd0(step, name, inputs, outputs):
+        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
+               flow=fl(step), trace_id=trace_id)
+    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}})
+    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
+    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
+    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
+    w.step(None, None, "ND2", S5_METHOD,
+           {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
+            "template": "quote-document.v1"},
+           {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."},
+           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id)
 
 
 def degraded_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
@@ -253,14 +349,55 @@ def degraded_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) 
     nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "none"},
         {"envelope": {"to": "cust-4471", "document_id": "none", "channel": "email"}})
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={"s6": "on_fail"})
-    return trace_id, w.certs, run
+    return trace_id, w.certs, run, w
 
 
 def resign(cert: dict, provider) -> dict:
-    """Sign a certificate AROUND the policy gate (negative example only)."""
+    """Sign a certificate AROUND the policy gate (negative examples only)."""
     unsigned = {k: v for k, v in cert.items() if k != "signature"}
     cert["signature"] = {"alg": "Ed25519", "value": base64.b64encode(provider.sign(jcs(unsigned))).decode()}
     return cert
+
+
+class Forge:
+    """Negative examples only: continue a run's chain by hand, signing
+    around the policy gate on purpose, then hand the forged chain back to a
+    fresh Authority so the remaining members and the run certificate are
+    issued through the gate as usual. `providers` maps a chain-member kind
+    (step | completion | authorization) to the key that signs it."""
+
+    def __init__(self, base: RunWriter, out: pathlib.Path, providers: dict):
+        self.base, self.out, self.providers = base, out, providers
+        self.members = []                                   # (file name, member) of the forged chain
+        out.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(base.disclose, out / "disclosure", dirs_exist_ok=True)
+
+    def keep(self, upto: int):
+        """Copy the base chain's first `upto` members byte-identical."""
+        for name, member in self.base.members[:upto]:
+            shutil.copyfile(self.base.out / name, self.out / name)
+            self.members.append((name, member))
+
+    def add(self, member: dict, name: str, kind: str = "step") -> dict:
+        """Chain `member` after the kept members (position/prev recomputed),
+        sign it with the kind's key around the gate, write it."""
+        prev = cert_digest(self.members[-1][1]) if self.members else "genesis"
+        member["chain"] = {"position": len(self.members) + 1, "prev": prev}
+        resign(member, self.providers[kind])
+        dump(self.out / name, member)
+        self.members.append((name, member))
+        return member
+
+    def adopt(self, auth: Authority, run_id: str) -> RunWriter:
+        """Give the forged chain to `auth` as that run's chain state (the one
+        place the generator reaches into the authority) and return a writer
+        that issues the rest through the gate."""
+        members = [m for _, m in self.members]
+        auth._chains[run_id] = (len(members) + 1, cert_digest(members[-1]), members)
+        w = RunWriter(auth, self.out)
+        w.certs = [m for m in members if "kind" not in m]
+        w.members = list(self.members)
+        return w
 
 
 def negative_run(src: pathlib.Path, out: pathlib.Path, certs: list, run: dict, provider):
@@ -296,6 +433,40 @@ def negative_run(src: pathlib.Path, out: pathlib.Path, certs: list, run: dict, p
     dump(out / "run.dec.json", neg_run)
 
 
+def negative_retry(auth: Authority, base: RunWriter, out: pathlib.Path, providers: dict, methods_dir: pathlib.Path):
+    """Negative (H4): a retry after `unknown` with no reconciliation. The
+    reconciled variant's chain is kept up to attempt 1's `unknown`
+    completion; attempt 2's certificate is then signed around gate 2i (the
+    authority would refuse it: retry-without-reconciliation), its completion
+    and the run certificate are issued through the gate. The verifier must
+    report exactly `retry-without-reconciliation` on the attempt-2
+    certificate and nothing else."""
+    f = Forge(base, out, providers)
+    names = [n for n, _ in base.members]
+    f.keep(names.index("completion-s6.dec.json") + 1)             # s1-s5, s6 attempt 1, completion unknown
+    (f.out / "disclosure" / "s6.attempt-2-inputs.json").unlink(missing_ok=True)
+    attempt1 = json.loads(json.dumps(f.members[-2][1]))
+    assert attempt1["subject"]["step_id"] == "s6" and attempt1["subject"]["attempt_id"] == 1
+    trace_id = attempt1["subject"]["run_id"]
+    inputs = json.loads((base.disclose / "s6-inputs.json").read_text())["payload"]
+    outputs = json.loads((base.disclose / "s6-outputs.json").read_text())["payload"]
+    in_c, in_salt = salted_commitment(inputs)
+    out_c, out_salt = salted_commitment(outputs)
+    attempt2 = attempt1
+    attempt2["subject"]["attempt_id"] = 2
+    attempt2["inputs"], attempt2["outputs"] = in_c, out_c
+    dump(f.out / "disclosure" / "s6.attempt-2-inputs.json", {"payload": inputs, "salt": in_salt})
+    dump(f.out / "disclosure" / "s6.attempt-2-outputs.json", {"payload": outputs, "salt": out_salt})
+    f.add(attempt2, "step-s6.attempt-2.dec.json", "step")        # around gate 2i
+    w = f.adopt(auth, trace_id)
+    key = attempt2["subject"]["idempotency_key_commitment"]
+    w.complete(None, None, "completed", {"delivered": True, "channel": "email"},
+               external_ref={"message_id": "msg-" + secrets.token_hex(6)},
+               flow=fl("s6"), trace_id=trace_id, idempotency_key=key, attempt=2)
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Generate the signed example runs with one fresh ephemeral key.")
     ap.add_argument("--out", default=str(ROOT / "examples"), help="examples directory (default: examples/)")
@@ -317,10 +488,15 @@ def main(argv=None):
         auth = Authority(store, registry, flow_registry=flows_dir)
         fb = out / "flow-bound"
         run_id = cargo_run(auth, out, methods_dir)
-        trace_id, certs, run = flow_bound_run(auth, fb, methods_dir)
+        trace_id, certs, run, _ = flow_bound_run(auth, fb, methods_dir)
         negative_run(fb, fb / "negative", certs, run, provider)
-        # each unit's variant from its own generator function: any one can be dropped alone
+        providers = {"step": provider, "completion": provider}
+        # each unit's variant and negative from its own generator function: any one can be dropped alone
         variants = [("D11 s5-degraded", fb / "variants" / "s5-degraded", degraded_run(auth, fb / "variants" / "s5-degraded", methods_dir))]
+        rec = reconciled_variant(auth, fb / "variants" / "s6-reconciled", methods_dir)
+        variants.append(("H4 s6-reconciled", fb / "variants" / "s6-reconciled", rec))
+        negatives = [("H4 retry-without-reconciliation", fb / "negative" / "retry-without-reconciliation",
+                      negative_retry(auth, rec[3], fb / "negative" / "retry-without-reconciliation", providers, methods_dir))]
         downgrades = [e for e in store.log_entries() if e["event"] == "class_downgrade"]
         refusals = [e for e in store.log_entries() if e["event"] == "refused"]
     finally:
@@ -331,8 +507,10 @@ def main(argv=None):
     print(f"run 2: {fb}: {FLOW_ID}@{FLOW_VERSION} run {trace_id} (run_id == trace_id): "
           f"6 step certificates + run certificate, all bound")
     print(f"negative: {fb / 'negative'}: s4 bound to flow.step s3, chain re-closed")
-    for label, path, (tid, _, _) in variants:
+    for label, path, (tid, *_) in variants:
         print(f"variant {label}: {path}: run {tid}")
+    for label, path, (tid, *_) in negatives:
+        print(f"negative {label}: {path}: run {tid}")
     print(f"issuance log: {len(refusals)} refusal(s), {len(downgrades)} class_downgrade note(s)")
     return 0
 
