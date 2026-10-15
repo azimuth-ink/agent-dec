@@ -377,6 +377,22 @@ def degradation_edges(step: dict) -> list:
     return edges
 
 
+def gate_authority_reason(step: dict, outcome: str):
+    """Gate authority (D14; paper §6.4, binding B12): the rule itself is the
+    companion validator's R14 on declarations, not a verifier rule. The
+    conformance reading only notes, as a divergence reason, that a `block`
+    outcome was reached by an edge from a step whose declared class is
+    ND2/ND3 or undeclared. Returns the reason, or None."""
+    if outcome != "block":
+        return None
+    dclass = step.get("nd_class")
+    if dclass in REPLAYABLE:
+        return None
+    return (f"gate-authority: block reached from {step.get('id')}, whose declared class is "
+            f"{dclass or 'undeclared'} (binding B12: only an ND0/ND1 step may be the source of an edge "
+            f"whose target is block)")
+
+
 def _dag(doc: dict):
     """Declared step graph: ids in document order, adjacency with the linear
     default (as in the companion validator's R6) plus resolvable `on_fail.to`
@@ -598,12 +614,9 @@ def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termina
                 if field == "on_fail" and kind == "outcome" and value == outcome and (L, field) not in exits:
                     exits.append((L, field))
                     degraded.append(f"{L} -> outcome {value} ({field})")
-                    if value == "block":
-                        dclass = by_id[L].get("nd_class")
-                        if dclass not in REPLAYABLE:
-                            divergent.append(f"gate-authority: block reached from {L}, whose declared class is "
-                                             f"{dclass or 'undeclared'} (binding B12: only an ND0/ND1 step may be the "
-                                             f"source of an edge whose target is block)")
+                    reason = gate_authority_reason(by_id[L], value)
+                    if reason:
+                        divergent.append(reason)
                     break
     # --- attempts of an effect step (binding B10/B17 are the verifier's step 1d; here only the count) ---
     for i, e in enumerate(entries):
