@@ -61,6 +61,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from dec_authority import (Authority, AuthorityStore, cert_digest, jcs, sha,  # noqa: E402
                            salted_commitment)
+from verify_dec import resolve_pointer  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 IMAGE = sha(b"example-image")
@@ -193,6 +194,18 @@ class RunWriter:
         self.certs.append(cert)
         return cert
 
+    def field_commitment(self, step_id: str, path: str, attempt=None) -> str:
+        """Disclose a field of a step's committed output for a path-level
+        claim (H5): a per-field salt is added to the outputs disclosure file
+        (`fields: {<pointer>: <salt>}`) and the field's commitment
+        sha256(salt ‖ JCS(field)) is returned."""
+        fp = self.disclose / f"{step_stem(step_id, attempt)}-outputs.json"
+        d = json.loads(fp.read_text())
+        salt = secrets.token_hex(16)
+        d.setdefault("fields", {})[path] = salt
+        dump(fp, d)
+        return sha(salt.encode() + jcs(resolve_pointer(d["payload"], path)))
+
     def complete(self, run_id, step_id, status, out_payload, external_ref=None, **kw):
         """Completion evidence after an effect step (H4): `out_payload` is
         committed (salted); `external_ref`, when given, is committed as
@@ -300,12 +313,15 @@ def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path
     nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
     # s4 — DECLARED ND0, methods/limits-check 3.1.0: digest checked against the flow at issuance (B5)
     nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
-    # s5 — DECLARED ND2: document generation, attested (conformance report), never certified
+    # s5 — DECLARED ND2: document generation, attested (conformance report), never certified. Its claims
+    #      manifest (H5): the rendered document states the limits decision (a value claim on s4's
+    #      `/decision` field, by that field's commitment) and cites the priced quote (a citation claim on
+    #      s3's committed output). The verifier checks the pointers and digests; it never reads the document.
     w.step(None, None, "ND2", S5_METHOD,
            {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
             "template": "quote-document.v1"},
            {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."},
-           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id)
+           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id, claims=s5_claims(w))
     # s6 — runtime-assigned ND0: notification-envelope composition (undeclared class); the flow declares it an
     #      effect step, so its certificate carries the idempotency key commitment and attempt counter (H4) and
     #      is followed by completion evidence recording what the step reported — never that the customer
@@ -320,6 +336,61 @@ def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path
                flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
     return trace_id, w.certs, run, w
+
+
+def s5_claims(w: RunWriter, decision_commitment=None) -> list:
+    """The s5 claims manifest of paper §4.4: a value claim on s4's `/decision`
+    (field commitment from the disclosure store, unless one is forced for a
+    negative) and a citation claim on s3's whole output."""
+    s3 = next(c for c in w.certs if c["subject"]["step_id"] == "s3")
+    return [
+        {"kind": "value", "ref": {"step_id": "s4", "path": "/decision"},
+         "commitment": decision_commitment or w.field_commitment("s4", "/decision")},
+        {"kind": "citation", "ref": {"step_id": "s3"}, "commitment": s3["outputs"]["commitment"]},
+    ]
+
+
+def negative_claim(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
+    """Negative (H5): the s5 claims manifest carries a wrong commitment on
+    its value claim (a `/decision` the chain never committed). The authority
+    issues it — gate 2k copies claims verbatim and reference integrity is the
+    verifier's — so this run is minted through the gate like any other; the
+    verifier must report exactly `claim-commitment-mismatch` and nothing
+    else. Its own disclosure directory carries the s4 field salt so the
+    path-level claim is checked, not left unchecked."""
+    w = RunWriter(auth, out)
+    trace_id = secrets.token_hex(16)
+
+    def nd0(step, name, inputs, outputs):
+        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
+               flow=fl(step), trace_id=trace_id)
+    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}})
+    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
+    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
+    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
+    w.field_commitment("s4", "/decision")                         # the field IS disclosed; the claim lies about it
+    wrong = salted_commitment("refer")[0]["commitment"]           # a commitment to a decision s4 never made
+    w.step(None, None, "ND2", S5_METHOD,
+           {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
+            "template": "quote-document.v1"},
+           {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, referred for review; valid 30 days."},
+           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id, claims=s5_claims(w, decision_commitment=wrong))
+    s6_triple(w, trace_id, methods_dir)
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run, w
+
+
+def s6_triple(w: RunWriter, trace_id: str, methods_dir: pathlib.Path):
+    """s6 as the flow-bound run issues it: the effect step's certificate
+    followed by a completed completion (H4)."""
+    s6_key = idempotency_key(trace_id, "s6")
+    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"),
+           {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
+           {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}},
+           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=s6_key, attempt=1)
+    w.complete(None, None, "completed", {"delivered": True, "channel": "email"},
+               external_ref={"message_id": "msg-" + secrets.token_hex(6)},
+               flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
 
 
 def idempotency_key(trace_id: str, step: str) -> str:
@@ -541,7 +612,9 @@ def main(argv=None):
         rec = reconciled_variant(auth, fb / "variants" / "s6-reconciled", methods_dir)
         variants.append(("H4 s6-reconciled", fb / "variants" / "s6-reconciled", rec))
         negatives = [("H4 retry-without-reconciliation", fb / "negative" / "retry-without-reconciliation",
-                      negative_retry(auth, rec[3], fb / "negative" / "retry-without-reconciliation", providers, methods_dir))]
+                      negative_retry(auth, rec[3], fb / "negative" / "retry-without-reconciliation", providers, methods_dir)),
+                     ("H5 claim-commitment-mismatch", fb / "negative" / "claim-commitment-mismatch",
+                      negative_claim(auth, fb / "negative" / "claim-commitment-mismatch", methods_dir))]
         downgrades = [e for e in store.log_entries() if e["event"] == "class_downgrade"]
         refusals = [e for e in store.log_entries() if e["event"] == "refused"]
     finally:

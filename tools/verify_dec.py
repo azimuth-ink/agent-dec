@@ -26,6 +26,17 @@ Implements the verification procedure from the companion paper (§5):
         as passed. Any FB violation is the per-step verdict
         `flow-binding-mismatch` with its reason (step-id | run-binding |
         flow-not-found | method-digest | class).
+  1c. Reference integrity (revision 2026-10-11; spec/01 "Claims manifest")
+        — for every claim in a certificate's claims[]: ref.step_id resolves
+        to a step certificate or attestation of this run (else finding
+        `claim-unreferenced`); that member precedes the claiming one in chain
+        order (else `claim-order`); without ref.path the claim's commitment
+        equals the member's outputs.commitment, with ref.path it equals the
+        disclosed field's commitment sha256(field salt ‖ JCS(field)) — the
+        outputs disclosure file's optional `fields: {<pointer>: <salt>}` —
+        (else `claim-commitment-mismatch`); a path-level claim whose field is
+        not disclosed is UNCHECKED, never passed. The step reads digests and
+        chain positions only; it never opens the claiming step's output.
   1d. Effect evidence (revision 2026-10-11; spec/01 "Verification step 1d")
         — for every effect step (declared effect: true when the flow is
         supplied, or carrying subject.idempotency_key_commitment, or named
@@ -112,6 +123,7 @@ import sys
 
 import rfc8785
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from cryptography.exceptions import InvalidSignature
 
@@ -231,6 +243,40 @@ def disclosure_stem(path: pathlib.Path, cert: dict, disclose: pathlib.Path) -> s
         if stem != sid and (disclose / f"{stem}-inputs.json").exists():
             return stem
     return sid
+
+
+def resolve_pointer(doc, path: str):
+    """RFC 6901 JSON Pointer resolution; raises KeyError when the path does
+    not resolve."""
+    cur = doc
+    for raw in path.split("/")[1:]:
+        token = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, list):
+            cur = cur[int(token)]
+        elif isinstance(cur, dict) and token in cur:
+            cur = cur[token]
+        else:
+            raise KeyError(path)
+    return cur
+
+
+def field_commitment(payload, path: str, salt: str) -> str:
+    """Per-field commitment under salted-jcs-sha256: sha256(salt ‖ JCS(field))
+    — the commitment a path-level claim carries (spec/01 "Claims manifest")."""
+    return sha(salt.encode() + jcs(resolve_pointer(payload, path)))
+
+
+def disclosed_field(disclosure_path: pathlib.Path, path: str):
+    """-> (payload, salt) for a field disclosed in a step's outputs file, where
+    the file's optional `fields` maps a JSON Pointer to that field's salt;
+    (None, None) when the file or the field's salt is absent."""
+    if not disclosure_path.exists():
+        return None, None
+    d = json.loads(disclosure_path.read_text())
+    salt = (d.get("fields") or {}).get(path)
+    if salt is None:
+        return None, None
+    return d["payload"], salt
 
 
 def check_commitment(commit_obj: dict, disclosure_path: pathlib.Path):
@@ -708,7 +754,7 @@ def main(argv=None):
     ap.add_argument("--trust-bundle", help="dec-trust/0.1 or dec-trust/0.2 bundle; overrides --pubkey (needed to resolve policy_authorities[] and approvers[])")
     ap.add_argument("--flow-registry", action="append", default=[], metavar="DIR",
                     help="directory of *.flow.yaml (repeatable); enables the registry half of step 1b and the conformance reading")
-    ap.add_argument("--disclosure", help="directory of <step>-inputs.json / <step>-outputs.json (attempt n > 1: <step>.attempt-<n>-…) (default: <dir>/disclosure)")
+    ap.add_argument("--disclosure", help="directory of <step>-inputs.json / <step>-outputs.json (attempt n > 1: <step>.attempt-<n>-…); an outputs file's optional fields {<pointer>: <salt>} lets path-level claims be checked (default: <dir>/disclosure)")
     ap.add_argument("--methods", help="directory of method artifacts for ND0 replay (default: <dir>/methods, else examples/methods)")
     ap.add_argument("--require-convergent", action="store_true",
                     help="exit 2 when the conformance reading is not convergent (evidence verdict unchanged)")
@@ -807,7 +853,7 @@ def main(argv=None):
         kind = member_kind(c)
         errs = list(validator.iter_errors(c)) if isinstance(c, dict) else []
         if errs or kind is None:
-            e = errs[0] if errs else None
+            e = best_match(errs) if errs else None
             fail(p.name, "structural-invalid",
                  f"schema: {e.json_path}: {e.message[:100]}" if e else
                  f"not a chain member (kind {c.get('kind')!r} is not a step certificate, authorization or completion evidence)")
@@ -821,8 +867,9 @@ def main(argv=None):
     run = load(run_path)
     if run is not None and (list(validator.iter_errors(run)) or run.get("kind") != "run"):
         errs = list(validator.iter_errors(run))
+        e = best_match(errs) if errs else None
         fail("run.dec.json", "structural-invalid",
-             f"schema: {errs[0].json_path}: {errs[0].message[:100]}" if errs else "not a run certificate")
+             f"schema: {e.json_path}: {e.message[:100]}" if e else "not a run certificate")
         run = None
     members.sort(key=lambda t: t[1]["chain"]["position"])
     steps = [(p, c) for p, c, k in members if k == "step"]
@@ -1041,6 +1088,53 @@ def main(argv=None):
                   f"  {p.name}" + ("  external_ref committed" if "external_ref_commitment" in c else ""))
 
     print(f"flow binding (step 1b): {binding_summary}")
+
+    # ---- 1c. reference integrity (spec/01 "Claims manifest", verification step 1c) ----
+    claims_summary = "no claims[] on any certificate (step 1c not applicable)"
+    manifests = [(p, c) for p, c in steps if "claims" in c]
+    if manifests:
+        checked = unchecked = 0
+        for p, c in manifests:
+            pos = c["chain"]["position"]
+            for n, claim in enumerate(c["claims"], 1):
+                ref, path = claim["ref"], claim["ref"].get("path")
+                label = f"claim {n} ({claim['kind']} on {ref['step_id']}{path or ''})"
+                targets = [(q, d) for q, d in steps if d["subject"]["step_id"] == ref["step_id"]]
+                if not targets:
+                    finding("claim-unreferenced", p.name, f"{label}: no step certificate or attestation for "
+                            f"'{ref['step_id']}' in this run's chain (evidence artifacts are not valid targets)")
+                    continue
+                earlier = [(q, d) for q, d in targets if d["chain"]["position"] < pos]
+                if not earlier:
+                    finding("claim-order", p.name, f"{label}: '{ref['step_id']}' (position "
+                            f"{targets[0][1]['chain']['position']}) does not precede the claiming step (position {pos})")
+                    continue
+                q, target = earlier[-1]                      # the nearest preceding certificate for that step
+                if path is None:
+                    if claim["commitment"] != target["outputs"]["commitment"]:
+                        finding("claim-commitment-mismatch", p.name, f"{label}: commitment {claim['commitment'][:19]}… != "
+                                f"the referenced certificate's outputs.commitment {target['outputs']['commitment'][:19]}…")
+                    checked += 1
+                    continue
+                payload, salt = disclosed_field(disclose / f"{disclosure_stem(q, target, disclose)}-outputs.json", path)
+                if payload is None:
+                    unchecked += 1
+                    note("claim-unchecked", p.name, f"{label}: path-level claim; the field is not disclosed (no salt for {path})")
+                    continue
+                try:
+                    recomputed = field_commitment(payload, path, salt)
+                except (KeyError, IndexError, ValueError, rfc8785.CanonicalizationError):
+                    finding("claim-commitment-mismatch", p.name, f"{label}: {path} does not resolve in the disclosed output")
+                    checked += 1
+                    continue
+                if recomputed != claim["commitment"]:
+                    finding("claim-commitment-mismatch", p.name, f"{label}: commitment {claim['commitment'][:19]}… != "
+                            f"the disclosed field's commitment {recomputed[:19]}…")
+                checked += 1
+        claims_summary = (f"{sum(len(c['claims']) for _, c in manifests)} claim(s) on {len(manifests)} certificate(s): "
+                          f"{checked} checked, {unchecked} UNCHECKED (path-level without disclosure), "
+                          f"{sum(1 for k, _, _ in findings if k.startswith('claim-'))} finding(s)")
+    print(f"claims (step 1c): {claims_summary}")
 
     # ---- 1d. effect evidence (spec/01 "Verification step 1d") ----
     flow_doc = resolved_flow[1] if resolved_flow is not None else None

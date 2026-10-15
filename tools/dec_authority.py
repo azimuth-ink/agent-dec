@@ -23,6 +23,8 @@ Policy gate (spec/02 "Policy gate at issuance"):
       no nd_class is unconstrained by the declaration.
   2e. trace binding — trace_id is copied into subject.trace_id; run_id
       defaults to it unless the caller declared an explicit run id.
+  2k. claims (revision 2026-10-11) — claims[] is copied verbatim after schema
+      validation; reference integrity is the verifier's step 1c.
   2j. hosted methods (revision 2026-10-11) — method.kind hosted: ND0 is
       refused outright; ND1 only when the configuration-record digest is
       entered in the method map with profile `hosted` and the evidence is
@@ -74,6 +76,7 @@ from datetime import datetime, timezone
 
 import rfc8785
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 
@@ -387,9 +390,10 @@ class Authority:
                         f"({cert['method']['ref']}@{cert['method']['version']})")
         probe = copy.deepcopy(cert)
         probe["signature"] = _PLACEHOLDER_SIG
-        errs = sorted(_VALIDATOR.iter_errors(probe), key=lambda e: e.json_path)
+        errs = list(_VALIDATOR.iter_errors(probe))
         if errs:
-            raise PolicyError("schema", f"{errs[0].json_path}: {errs[0].message[:120]}")
+            e = best_match(errs)
+            raise PolicyError("schema", f"{e.json_path}: {e.message[:120]}")
 
     # -- policy gate: flow binding (spec/02 items 2b-2d) --
     def _gate_flow(self, run_id, step_id, klass, method, flow):
@@ -492,7 +496,7 @@ class Authority:
     def issue_step(self, run_id, step_id, klass, method, inputs_commitment,
                    outputs_commitment, environment, evidence, *,
                    flow=None, trace_id=None, reason=None,
-                   effect=None, idempotency_key=None, attempt=None) -> dict:
+                   effect=None, idempotency_key=None, attempt=None, claims=None) -> dict:
         """`flow={id, version, step}` and `trace_id` are the v0.2 optional
         bindings. With `flow`, `step_id` may be None (set from flow.step) and
         must otherwise equal it. With `trace_id`, `run_id` may be None (then
@@ -503,7 +507,9 @@ class Authority:
         `idempotency_key` (a commitment) and `attempt` (default 1) are the
         effect-step subject fields; gate 2i refuses attempt n+1 unless
         attempt n's completion is failed | reconciled, and an attempt beyond
-        the declared attempts.max."""
+        the declared attempts.max. `claims` (the claims manifest, a list) is
+        copied verbatim after schema validation (gate 2k): reference
+        integrity is the verifier's check, by design."""
         if trace_id is not None and run_id is None:
             run_id = trace_id                                                      # 2e
         if run_id is None:
@@ -529,6 +535,8 @@ class Authority:
                 "environment": environment, "evidence": evidence,
                 "chain": {"position": position, "prev": prev},
             }
+            if claims is not None:
+                cert["claims"] = copy.deepcopy(list(claims))                                        # 2k
             self._sign(cert)                                                                       # 2, schema
         except PolicyError as e:
             self.store.log("refused", run_id=run_id, step_id=subject["step_id"], reason=e.reason,
@@ -679,7 +687,7 @@ class Authority:
         probe = copy.deepcopy(run); probe["signature"] = _PLACEHOLDER_SIG
         errs = list(_VALIDATOR.iter_errors(probe))
         if errs:
-            raise PolicyError("schema", f"run schema: {errs[0].message[:120]}")
+            raise PolicyError("schema", f"run schema: {best_match(errs).message[:120]}")
         sig = prov.sign(jcs({k: v for k, v in run.items() if k != "signature"}))
         run["signature"] = {"alg": "Ed25519", "value": base64.b64encode(sig).decode()}
         closure = {k: manifest[k] for k in ("outcome", "termination", "terminated_at") if k in manifest}
