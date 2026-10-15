@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://azimuth.ink/schemas/dec/v0.2/dec.schema.json",
   "title": "Deterministic Execution Certificate v0.2",
-  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
+  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading). Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
   "oneOf": [
     { "$ref": "#/$defs/stepCertificate" },
     { "$ref": "#/$defs/runCertificate" }
@@ -16,6 +16,21 @@
     },
     "runId": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
     "stepId": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+    "outcomeName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "description": "A declared terminal outcome of a run (the companion flow.spec's outcomeName form; the default set is allow, block, clarify, review, error). Binding B9: a flow-bound run's manifest.outcome is one of the flow's declared outcomes — checked by the verifier's conformance reading, not by this schema."
+    },
+    "termination": {
+      "enum": ["completed", "failed", "cancelled", "expired"],
+      "description": "How a run ended, as a lifecycle state distinct from its business outcome (revision 2026-10-11)."
+    },
+    "via": {
+      "enum": ["primary", "on_fail"],
+      "description": "The edge by which a manifest step was reached: the declared next path, or a declared on_fail edge of the preceding step. Absent means primary."
+    },
     "ndClass": {
       "enum": ["ND0", "ND1", "ND2", "ND3"],
       "description": "ND0 deterministic | ND1 bounded selection | ND2 constrained generation | ND3 open generation."
@@ -196,6 +211,9 @@
           "required": ["agent_version", "steps"],
           "properties": {
             "agent_version": { "type": "string", "maxLength": 128 },
+            "outcome": { "$ref": "#/$defs/outcomeName", "description": "The run's declared terminal outcome (revision 2026-10-11); when the run is flow-bound it is one of the flow's declared outcomes (binding B9, verifier conformance reading)." },
+            "termination": { "$ref": "#/$defs/termination" },
+            "terminated_at": { "$ref": "#/$defs/rfc3339", "description": "The instant at which the run's termination state was reached, written at closure beside termination. When absent the run certificate's issued_at stands in — in particular as the parent's cancellation instant for binding B14." },
             "steps": {
               "type": "array",
               "minItems": 1,
@@ -207,10 +225,11 @@
                   "step_id": { "$ref": "#/$defs/stepId" },
                   "class": { "$ref": "#/$defs/ndClass", "description": "The canonical class field; no nd_class mirror exists." },
                   "cert_digest": { "$ref": "#/$defs/sha256" },
-                  "flow_step": { "$ref": "#/$defs/stepId", "description": "Present iff the step certificate with this cert_digest carries subject.flow, and then equals its subject.flow.step (FB3). An entry without it inside a flow-bound run is a step that ran outside the declaration (conformance reading)." }
+                  "flow_step": { "$ref": "#/$defs/stepId", "description": "Present iff the step certificate with this cert_digest carries subject.flow, and then equals its subject.flow.step (FB3). An entry without it inside a flow-bound run is a step that ran outside the declaration (conformance reading)." },
+                  "via": { "$ref": "#/$defs/via" }
                 }
               },
-              "description": "The realized step DAG in chain order (binding B6)."
+              "description": "The realized step DAG in chain order (binding B6): step certificates only; evidence artifacts are covered by the chain arithmetic without appearing here."
             }
           }
         },
@@ -240,7 +259,10 @@
       "then": {
         "properties": {
           "subject": { "not": { "anyOf": [ { "required": ["flow"] }, { "required": ["trace_id"] } ] } },
-          "manifest": { "properties": { "steps": { "items": { "not": { "required": ["flow_step"] } } } } }
+          "manifest": {
+            "not": { "anyOf": [ { "required": ["outcome"] }, { "required": ["termination"] }, { "required": ["terminated_at"] } ] },
+            "properties": { "steps": { "items": { "not": { "anyOf": [ { "required": ["flow_step"] }, { "required": ["via"] } ] } } } }
+          }
         }
       }
     }

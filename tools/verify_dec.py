@@ -52,6 +52,17 @@ Implements the verification procedure from the companion paper (§5):
   its own heading and never changes it. --require-convergent makes a
   non-convergent reading exit 2 (evidence intact; exit 1 is reserved for
   evidence failures).
+  Reading extended for declared degradation (revision 2026-10-11, binding
+  B9): a manifest entry with `via: on_fail` is convergent iff the declared
+  flow has that degradation edge (on_fail.to, or the {to} form of
+  bound.on_exceed / attempts.on_exceed) from the preceding step; a run whose
+  `outcome` is the outcome a step's declared edge names is read as having
+  taken that edge; re-entering the primary path after a `latch: true` edge
+  is divergent; an `outcome` outside the declared (or default) outcomes is
+  divergent; `block` reached by an edge from a step not declared ND0/ND1 is
+  divergent (gate authority, B12); `termination: cancelled | expired`, when
+  recorded, leaves the unrun steps not absent. Without a manifest the latch
+  and outcome rules have nothing to read and are not reported as passed.
 
 Canonicalization is RFC 8785 via the `rfc8785` library (as of 0.2.0; the
 v0.1 tooling's JCS-compatible subset is retired, see CHANGELOG).
@@ -159,6 +170,20 @@ def verify_signature(cert: dict, pubkey) -> bool:
         return False
 
 
+def disclosure_stem(path: pathlib.Path, cert: dict, disclose: pathlib.Path) -> str:
+    """The stem of a step certificate's disclosure files: `<sid>` for
+    `step-<sid>.dec.json`; for any other file name (a repeated step written as
+    `step-<sid>.<n>.dec.json`, a re-signed negative), the file stem after
+    `step-` when such disclosure files exist, else `<sid>`."""
+    sid = cert["subject"]["step_id"]
+    name = path.name
+    if name.startswith("step-") and name.endswith(".dec.json"):
+        stem = name[len("step-"):-len(".dec.json")]
+        if stem != sid and (disclose / f"{stem}-inputs.json").exists():
+            return stem
+    return sid
+
+
 def check_commitment(commit_obj: dict, disclosure_path: pathlib.Path):
     if not disclosure_path.exists():
         return None, None  # nothing disclosed; commitment stands unopened
@@ -248,18 +273,64 @@ def declared_step(doc: dict, step_id: str):
 
 
 # ---- conformance reading (spec/01 "Conformance reading of the manifest") ----
+DEFAULT_OUTCOMES = ("allow", "block", "clarify", "review", "error")   # flow.spec default when spec.outcomes is absent
+
+
+def declared_outcomes(doc: dict) -> list:
+    """The flow's declared outcomes, or the companion validator's default set
+    when `spec.outcomes` is absent (never materialized into the document)."""
+    outcomes = (doc.get("spec") or {}).get("outcomes")
+    return list(outcomes) if isinstance(outcomes, list) and outcomes else list(DEFAULT_OUTCOMES)
+
+
+def _target(obj):
+    """{to: step} | {outcome: name} | 'fail' | 'flag' | None -> (kind, value)."""
+    if isinstance(obj, dict):
+        if obj.get("to"):
+            return "to", obj["to"]
+        if obj.get("outcome"):
+            return "outcome", obj["outcome"]
+    elif obj == "fail":
+        return "outcome", "error"
+    return None, None
+
+
+def degradation_edges(step: dict) -> list:
+    """The declared degradation edges leaving a step, as (field, kind, value,
+    latch): on_fail {to|outcome, latch?}, bound.on_exceed and
+    attempts.on_exceed in their {to|outcome} forms (`fail` reads as
+    {outcome: error}; `flag` declares no edge)."""
+    edges = []
+    for field, obj in (("on_fail", step.get("on_fail")),
+                       ("bound.on_exceed", (step.get("bound") or {}).get("on_exceed") if isinstance(step.get("bound"), dict) else None),
+                       ("attempts.on_exceed", (step.get("attempts") or {}).get("on_exceed") if isinstance(step.get("attempts"), dict) else None)):
+        kind, value = _target(obj)
+        if kind:
+            edges.append((field, kind, value, bool(isinstance(obj, dict) and obj.get("latch"))))
+    return edges
+
+
 def _dag(doc: dict):
     """Declared step graph: ids in document order, adjacency with the linear
-    default (as in the companion validator's R6), the forward DAG and the
-    back-edges (DFS classification from the first step: an edge into a step
-    still on the DFS stack is a back-edge — a loop step's return to itself or
-    to an ancestor, or a loop body's return to the loop step that heads it)."""
+    default (as in the companion validator's R6) plus resolvable `on_fail.to`
+    edges (the companion validator reads them as step-graph edges too), the
+    forward DAG and the back-edges (DFS classification from the first step:
+    an edge into a step still on the DFS stack is a back-edge — a loop step's
+    return to itself or to an ancestor, or a loop body's return to the loop
+    step that heads it). `primary` holds the `next` edges alone: the path a
+    run takes when nothing degrades."""
     steps = flow_steps(doc)
     ids = [s.get("id") for s in steps]
     kinds = {s.get("id"): s.get("kind", "sync") for s in steps}
-    adj = {}
+    adj, primary = {}, {}
     for i, s in enumerate(steps):
-        adj[s.get("id")] = [n for n in (s.get("next") or ([ids[i + 1]] if i + 1 < len(ids) else [])) if n in kinds]
+        nxt = [n for n in (s.get("next") or ([ids[i + 1]] if i + 1 < len(ids) else [])) if n in kinds]
+        primary[s.get("id")] = list(nxt)
+        on_fail = s.get("on_fail") if isinstance(s.get("on_fail"), dict) else {}
+        to = on_fail.get("to")
+        if to in kinds and to != s.get("id") and to not in nxt:
+            nxt = nxt + [to]
+        adj[s.get("id")] = nxt
     forward = {u: [] for u in ids}
     back = set()
     color = {}
@@ -295,10 +366,32 @@ def _dag(doc: dict):
     return ids, kinds, adj, forward, back, reach, {s.get("id"): s for s in steps}
 
 
-def conformance_reading(flow_doc: dict, realized: list) -> dict:
-    """`realized`: the manifest in chain order as [(step_id, flow_step|None)].
-    Returns {reading, realized, divergent[], absent[], failed[]} where
-    reading is convergent | divergent | absent | failed-run.
+def _entries(realized: list) -> list:
+    """Normalize the manifest input: each entry is (step_id, flow_step|None)
+    or {step_id, flow_step?, via?, key?, attempt?}; returns dicts with
+    `via` defaulting to primary (spec/01: absent means primary)."""
+    out = []
+    for e in realized:
+        if isinstance(e, dict):
+            d = {"step_id": e.get("step_id"), "flow_step": e.get("flow_step"),
+                 "via": e.get("via") or "primary", "key": e.get("key"), "attempt": e.get("attempt")}
+        else:
+            sid, fs = e
+            d = {"step_id": sid, "flow_step": fs, "via": "primary", "key": None, "attempt": None}
+        out.append(d)
+    return out
+
+
+def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termination=None,
+                        children_ok=None) -> dict:
+    """`realized`: the manifest in chain order as [(step_id, flow_step|None)]
+    or as dicts {step_id, flow_step, via, key, attempt} (see _entries).
+    `outcome` / `termination`: the manifest's fields when recorded.
+    `children_ok`: the result of the cancellation-propagation check (step
+    1d(c)): True, False (finding cancellation-not-propagated) or None
+    (unchecked). Returns {reading, realized, manifest, divergent[], absent[],
+    failed[], degraded[], notes[]} where reading is convergent | divergent |
+    absent | failed-run.
 
     Rules (spec/01): divergent if any entry is unbound or names an undeclared
     step, if a step repeats without a declared `kind: loop` step on its
@@ -308,11 +401,32 @@ def conformance_reading(flow_doc: dict, realized: list) -> dict:
     absent if a declared step has no entry, except steps reachable only
     through a branch not taken at a declared `choice`; a loop step whose
     repeat count exceeds bound.max is divergent (on_exceed: flag) or a failed
-    run (on_exceed: fail); convergent otherwise."""
+    run (on_exceed: fail); convergent otherwise.
+
+    Reading extended for declared degradation (revision 2026-10-11, binding
+    B9): an entry with `via: on_fail` is convergent iff the preceding
+    entry's declared step has a degradation edge to it (on_fail.to, or the
+    {to} form of bound.on_exceed / attempts.on_exceed); a run that ends in
+    the outcome a step's declared edge names is read as having taken that
+    edge (the step's primary successors are not absent); a step that ran
+    after a `latch: true` edge was taken, off the primary path from the
+    edge's target, is a latched re-entry (divergent); `outcome` not among
+    the declared outcomes (or the default five) is divergent; `block`
+    reached by an edge from a step whose declared class is not ND0/ND1 is
+    divergent (gate authority, binding B12); `termination` cancelled or
+    expired, when recorded, leaves the unrun steps not absent; a
+    cancellation-propagation finding on the parent makes it divergent. These
+    rules read the manifest; without one they have nothing to read and are
+    not reported as passed."""
     ids, kinds, adj, forward, back, reach, by_id = _dag(flow_doc)
-    divergent, absent, failed = [], [], []
+    primary = {}
+    for i, s in enumerate(flow_steps(flow_doc)):
+        primary[s.get("id")] = [n for n in (s.get("next") or ([ids[i + 1]] if i + 1 < len(ids) else [])) if n in kinds]
+    entries = _entries(realized)
+    divergent, absent, failed, degraded, notes = [], [], [], [], []
     seq = []
-    for pos, (sid, fs) in enumerate(realized, 1):
+    for pos, e in enumerate(entries, 1):
+        sid, fs = e["step_id"], e["flow_step"]
         if fs is None:
             divergent.append(f"off-plan: [{sid}] at position {pos} is unbound (no subject.flow)")
         elif fs not in kinds:
@@ -332,32 +446,109 @@ def conformance_reading(flow_doc: dict, realized: list) -> dict:
     for s in ids:
         if count.get(s, 0) > 1 and not may_repeat(s):
             divergent.append(f"repeat: {s} ran {count[s]} times without a declared loop step on its cycle")
+    exits = []          # (step, edge field) for declared edges to an outcome the run ended in
     for L in loop_steps:
         bound = by_id[L].get("bound") or {}
         mx, on_exceed = bound.get("max"), bound.get("on_exceed", "flag")
         n = count.get(L, 0)
         if isinstance(mx, int) and n > mx:
-            msg = f"loop-exceeded: {L} ran {n} times > bound.max {mx} (on_exceed: {on_exceed})"
-            (failed if on_exceed == "fail" else divergent).append(msg)
+            kind, value = _target(on_exceed)
+            if on_exceed == "fail":
+                failed.append(f"loop-exceeded: {L} ran {n} times > bound.max {mx} (on_exceed: fail)")
+            elif kind == "outcome":
+                if outcome == value:
+                    degraded.append(f"{L} -> outcome {value} (bound.on_exceed after {n} iterations)")
+                    exits.append((L, "bound.on_exceed"))
+                else:
+                    divergent.append(f"loop-exceeded: {L} ran {n} times > bound.max {mx} and the run did not end in "
+                                     f"the declared on_exceed outcome {value} (outcome: {outcome})")
+            elif kind == "to":
+                divergent.append(f"loop-exceeded: {L} ran {n} times > bound.max {mx} (on_exceed: to {value})")
+            else:
+                divergent.append(f"loop-exceeded: {L} ran {n} times > bound.max {mx} (on_exceed: flag)")
     for u in ids:
         for v in forward[u]:
             if u in first and v in first and (first[u] > first[v] or last[u] > last[v]):
                 divergent.append(f"order: {v} precedes {u}, but the declared flow has {u} -> {v}")
+
+    # --- declared degradation (B9): via: on_fail entries, latches, outcome, gate authority ---
+    taken = {}          # step -> target it degraded to by a taken `to` edge
+    latched = []        # (index of the on_fail entry, source step, target step)
+    for i, e in enumerate(entries):
+        if e["via"] != "on_fail":
+            continue
+        fs = e["flow_step"]
+        if fs not in kinds:
+            continue                                   # already divergent (off-plan)
+        prev_entries = [p for p in entries[:i] if p["flow_step"] in kinds]
+        if not prev_entries:
+            divergent.append(f"degradation: {fs} at position {i + 1} is reached via on_fail with no preceding step")
+            continue
+        src = prev_entries[-1]["flow_step"]
+        edges = [(f, k, v, l) for f, k, v, l in degradation_edges(by_id[src]) if k == "to" and v == fs]
+        if not edges:
+            divergent.append(f"degradation: {fs} at position {i + 1} is reached via on_fail, but the declared flow has no "
+                             f"on_fail or on_exceed edge {src} -> {fs}")
+            continue
+        field, _, _, latch = edges[0]
+        taken[src] = fs
+        degraded.append(f"{src} -> {fs} ({field}{', latched' if latch else ''})")
+        if latch:
+            latched.append((i, src, fs))
+    for i, src, tgt in latched:
+        for j, e in enumerate(entries[i + 1:], i + 1):
+            fs = e["flow_step"]
+            if fs in kinds and fs not in reach.get(tgt, set()):     # off every declared path from the target
+                divergent.append(f"latched re-entry: {fs} ran at position {j + 1} after the latched on_fail edge "
+                                 f"{src} -> {tgt} was taken")
+    if outcome is not None:
+        allowed = declared_outcomes(flow_doc)
+        if outcome not in allowed:
+            divergent.append(f"outcome: {outcome} is not among the declared outcomes ({', '.join(allowed)})")
+        elif ran:
+            L = ran[-1]
+            for field, kind, value, _ in degradation_edges(by_id[L]):
+                if kind == "outcome" and value == outcome and (L, field) not in exits:
+                    exits.append((L, field))
+                    degraded.append(f"{L} -> outcome {value} ({field})")
+                    if value == "block":
+                        dclass = by_id[L].get("nd_class")
+                        if dclass not in REPLAYABLE:
+                            divergent.append(f"gate-authority: block reached from {L}, whose declared class is "
+                                             f"{dclass or 'undeclared'} (binding B12: only an ND0/ND1 step may be the "
+                                             f"source of an edge whose target is block)")
+                    break
+    if children_ok is False:
+        divergent.append("cancellation-not-propagated: a child run of this cancelled parent was not cancelled or "
+                         "completed within cancel_propagation_s (step 1d(c))")
+
+    # --- absent: the primary path, re-routed by the degradation edges the run took ---
     expected, todo = set(), ([ids[0]] if ids else [])
+    exited = {s for s, _ in exits}
     while todo:
         u = todo.pop()
         if u in expected:
             continue
         expected.add(u)
-        succ = forward[u]
-        if kinds[u] == "choice":
-            taken = [v for v in succ if v in first]
-            succ = taken or succ
+        if u in taken:
+            succ = [taken[u]]
+        elif u in exited and u == (ran[-1] if ran else None):
+            succ = []
+        else:
+            succ = [v for v in forward[u] if v in primary.get(u, [])]
+            if kinds[u] == "choice":
+                picked = [v for v in succ if v in first]
+                succ = picked or succ
         todo.extend(succ)
-    absent = [s for s in ids if s in expected and s not in first]
+    if termination in ("cancelled", "expired"):
+        absent = []
+        notes.append(f"termination {termination} recorded: steps not run are not absent")
+    else:
+        absent = [s for s in ids if s in expected and s not in first]
     reading = "failed-run" if failed else "divergent" if divergent else "absent" if absent else "convergent"
-    return {"reading": reading, "realized": seq, "manifest": realized,
-            "divergent": divergent, "absent": absent, "failed": failed}
+    return {"reading": reading, "realized": seq, "manifest": realized, "entries": entries,
+            "divergent": divergent, "absent": absent, "failed": failed, "degraded": degraded,
+            "notes": notes, "outcome": outcome, "termination": termination}
 
 
 def format_reading(result: dict) -> str:
@@ -372,7 +563,15 @@ def format_reading(result: dict) -> str:
 
 
 def realized_text(result: dict) -> str:
-    return " ".join(fs if fs is not None else f"[{sid}]" for sid, fs in result["manifest"]) or "(empty)"
+    """The manifest in the paper's notation: `[sid]` for an unbound entry,
+    `->sid` for an entry reached via a declared on_fail edge."""
+    parts = []
+    for e in result.get("entries") or _entries(result["manifest"]):
+        txt = e["flow_step"] if e["flow_step"] is not None else f"[{e['step_id']}]"
+        if e["via"] == "on_fail":
+            txt = "->" + txt
+        parts.append(txt)
+    return " ".join(parts) or "(empty)"
 
 
 # ---- main procedure ----
@@ -631,9 +830,10 @@ def main(argv=None):
     # ---- 3. disclosure + 4. ND0 replay + per-step verdict ----
     for p, c in steps:
         sid, klass = c["subject"]["step_id"], c["subject"]["class"]
+        stem = disclosure_stem(p, c, disclose)
         try:
-            in_ok, in_payload = check_commitment(c["inputs"], disclose / f"{sid}-inputs.json")
-            out_ok, out_payload = check_commitment(c["outputs"], disclose / f"{sid}-outputs.json")
+            in_ok, in_payload = check_commitment(c["inputs"], disclose / f"{stem}-inputs.json")
+            out_ok, out_payload = check_commitment(c["outputs"], disclose / f"{stem}-outputs.json")
         except (ValueError, KeyError, rfc8785.CanonicalizationError) as e:
             fail(p.name, "disclosed-mismatch", f"disclosure files unreadable ({str(e)[:60]})")
             in_ok = out_ok = in_payload = out_payload = None
@@ -692,10 +892,22 @@ def main(argv=None):
             print(f"  reading:  not available — {why}")
         else:
             fpath, fdoc = resolved_flow
-            realized = [(m["step_id"], m.get("flow_step")) for m in run["manifest"]["steps"]]
-            result = conformance_reading(fdoc, realized)
+            man = run["manifest"]
+            realized = [{"step_id": m["step_id"], "flow_step": m.get("flow_step"), "via": m.get("via")}
+                        for m in man["steps"]]
+            result = conformance_reading(fdoc, realized, outcome=man.get("outcome"), termination=man.get("termination"))
             print(f"  flow:     {rf['id']}@{rf['version']}  ({fpath})")
             print(f"  realized: {realized_text(result)}")
+            recorded = []
+            if "outcome" in man:
+                recorded.append(f"outcome: {man['outcome']}")
+            if "termination" in man:
+                recorded.append(f"termination: {man['termination']}" + (f" at {man['terminated_at']}" if "terminated_at" in man else ""))
+            print(f"  manifest: {'  '.join(recorded) if recorded else 'no outcome / termination recorded (the outcome and latch rules have nothing to read; not passed)'}")
+            if result["degraded"]:
+                print(f"  degraded: {'; '.join(result['degraded'])}  (declared degradation paths taken; convergent by declaration)")
+            for n in result["notes"]:
+                print(f"  note:     {n}")
             print(f"  reading:  {format_reading(result)}")
             if result["reading"] in ("divergent", "failed-run") and result["absent"]:
                 print(f"  also absent (declared, not run): {' '.join(result['absent'])}")

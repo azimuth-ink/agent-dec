@@ -22,6 +22,8 @@ Exercises spec/02-issuing-authority.md end-to-end in a temp directory:
      - an undeclared step (s3, no nd_class) is issued ND1 without any finding
      - the trust bundle is dec-trust/0.2 and carries flow_registries[]; the
        verifier resolves the registry from the bundle alone
+     - (D11) closure records outcome, termination (+ terminated_at) and per-step
+       via; an outcome the flow does not declare is REFUSED (outcome-undeclared)
   5. rotate; issue a second run under key 2; both runs verify
      (retired key valid inside its window)
   6. revoke key 1; run 1 now FAILS verification, run 2 still verifies
@@ -150,7 +152,7 @@ def issue_quote_run(auth: Authority, trace_id: str, out_dir: pathlib.Path, s3_cl
           GEN_ENV, ATTEST, flow=fl("s5"), trace_id=trace_id)
     nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
         {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}})
-    run = auth.issue_run(trace_id, "quote-agent/1.0.0")
+    run = auth.issue_run(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
     (out_dir / "run.dec.json").write_text(json.dumps(run, indent=2, sort_keys=True))
     return run
 
@@ -199,6 +201,13 @@ def main():
         rc, out = verify(tmp / "runQ", bundle)
         expect("flow-bound run verifies; FB4 resolved from the bundle's flow_registries[]; reading convergent",
                rc == 0 and "registry half FB4 passed" in out and "reading:  convergent" in out)
+        # D11: closure wrote outcome / termination / terminated_at / via; an undeclared outcome is refused
+        expect("closure recorded outcome allow, termination completed (+ terminated_at) and via primary on every entry",
+               run_q["manifest"]["outcome"] == "allow" and run_q["manifest"]["termination"] == "completed"
+               and "terminated_at" in run_q["manifest"] and all(m["via"] == "primary" for m in run_q["manifest"]["steps"])
+               and "manifest: outcome: allow  termination: completed" in out)
+        refused("closure with outcome 'escalate' (not declared by quote-issue)", "outcome-undeclared",
+                lambda: auth.issue_run(trace, "quote-agent/1.0.0", outcome="escalate"))
 
         # 4: flow-not-found (unknown version / unknown step / step_id disagrees with flow.step)
         args = (method("limits-check-3.1.0"), salted_commitment({"limit": 1})[0], salted_commitment({"decision": "approve"})[0],

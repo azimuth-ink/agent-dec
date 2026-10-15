@@ -85,13 +85,16 @@ class Minter:
         oc, osalt = da.salted_commitment(outputs)
         c = self.auth.issue_step(run_id, step_id, klass, m, ic, oc, env, ev, **kw)
         sid = c["subject"]["step_id"]
-        dump(d / "disclosure" / f"{sid}-inputs.json", {"payload": inputs, "salt": isalt})
-        dump(d / "disclosure" / f"{sid}-outputs.json", {"payload": outputs, "salt": osalt})
-        dump(d / f"step-{sid}.dec.json", c)
+        stem = sid
+        if (d / f"step-{sid}.dec.json").exists():            # a repeated step: keep both certificates
+            stem = f"{sid}.{c['chain']['position']}"
+        dump(d / "disclosure" / f"{stem}-inputs.json", {"payload": inputs, "salt": isalt})
+        dump(d / "disclosure" / f"{stem}-outputs.json", {"payload": outputs, "salt": osalt})
+        dump(d / f"step-{stem}.dec.json", c)
         return c
 
-    def close(self, d, run_id, agent="quote-agent/1.0.0"):
-        r = self.auth.issue_run(run_id, agent)
+    def close(self, d, run_id, agent="quote-agent/1.0.0", **closure):
+        r = self.auth.issue_run(run_id, agent, **closure)
         dump(d / "run.dec.json", r)
         return r
 
@@ -100,16 +103,18 @@ class Minter:
         cert["signature"] = {"alg": "Ed25519", "value": base64.b64encode(self.provider.sign(da.jcs(unsigned))).decode()}
         return cert
 
-    def quote_run(self, name, trace=TRACE, steps=("s1", "s2", "s3", "s4", "s5", "s6"), unbound=()):
+    def quote_run(self, name, trace=TRACE, steps=("s1", "s2", "s3", "s4", "s5", "s6"), unbound=(),
+                  flow_id="quote-issue", version="2.0.0", closure=None):
         """A quote-issue@2.0.0 run over the given declared steps (in that
         order), all ND0 except s5 (ND2); ids in `unbound` are issued without
-        subject.flow. Returns (dir, [certs], run)."""
+        subject.flow. `closure`: keyword arguments for issue_run (outcome,
+        termination, via, ...). Returns (dir, [certs], run)."""
         d = self.run_dir(name)
         certs = []
         for sid in steps:
             kw = {"trace_id": trace}
             if sid not in unbound:
-                kw["flow"] = fl(sid)
+                kw["flow"] = fl(sid, version=version, flow_id=flow_id)
             if sid == "s5":
                 certs.append(self.step(d, trace, "s5", "ND2",
                                        {"ref": "prompts/quote-document", "version": "1.0.0", "digest": da.sha(b"qd")},
@@ -117,7 +122,7 @@ class Minter:
             else:
                 name, inputs, outputs = ND0_STEPS.get(sid, ND0_STEPS["s3"])   # an undeclared step: any registered method
                 certs.append(self.step(d, trace, sid, "ND0", method(name), inputs, outputs, **kw))
-        run = self.close(d, trace)
+        run = self.close(d, trace, **(closure or {}))
         return d, certs, run
 
 
@@ -135,6 +140,63 @@ ND0_STEPS = {
 @pytest.fixture
 def minter(tmp_path):
     return Minter(tmp_path)
+
+
+# A flow with the revision 2026-10-11 declarations (the shape of the running
+# example's degradation edges: s3 on_fail -> review, s4 on_fail -> block, s5
+# on_fail -> s6 latched, s6 an effect step with attempts), under its own id so
+# the committed canonical descriptor is never retyped here.
+DEGRADED_FLOW_YAML = """\
+apiVersion: flow.spec/v0.2
+kind: Flow
+metadata:
+  id: quote-degrade
+  name: "Retail quote issuance with declared degradation (test flow)"
+  version: 1.0.0
+  owner: { business: retail-products, technical: team-quotes }
+  criticality: P0
+spec:
+  trigger: { type: user_interaction }
+  outcomes: [allow, block, clarify, review, error]
+  steps:
+    - { id: s1, component: edge.api-gateway,      op: receive,   kind: sync, next: [s2] }
+    - { id: s2, component: identity.session,      op: authorize, kind: sync, next: [s3] }
+    - { id: s3, component: payments.quote-engine, op: price,     kind: sync, on_fail: { outcome: review }, next: [s4] }
+    - { id: s4, component: risk.limits-check,     op: evaluate,  kind: sync, nd_class: ND0,
+        method: { ref: methods/limits-check, version: 3.1.0, digest: "sha256:fad9362bcab1866e2e08bfb0f98c5a199b01b231ad13b855dcee86444e43d6b6" },
+        on_fail: { outcome: block }, next: [s5] }
+    - { id: s5, component: docs.render,           op: generate,  kind: async, nd_class: ND2,
+        on_fail: { to: s6, latch: true }, next: [s6] }
+    - { id: s6, component: notify.customer,       op: deliver,   kind: async, effect: true,
+        attempts: { max: 3, on_exceed: { outcome: error } } }
+  cancel_propagation_s: 30
+  max_decision_age_s: 300
+  telemetry: { required_signals: [trace] }
+"""
+
+
+@pytest.fixture
+def degraded_flow():
+    return yaml.safe_load(DEGRADED_FLOW_YAML)
+
+
+@pytest.fixture
+def degraded_registry(tmp_path):
+    """A flow registry directory holding DEGRADED_FLOW_YAML (quote-degrade@1.0.0)."""
+    reg = tmp_path / "degraded-registry"
+    reg.mkdir()
+    (reg / "quote-degrade.flow.yaml").write_text(DEGRADED_FLOW_YAML)
+    return reg
+
+
+@pytest.fixture
+def dminter(tmp_path, degraded_registry):
+    """A Minter whose authority resolves the degraded test flow."""
+    return Minter(tmp_path, flows=degraded_registry)
+
+
+def dfl(step):
+    return fl(step, version="1.0.0", flow_id="quote-degrade")
 
 
 @pytest.fixture

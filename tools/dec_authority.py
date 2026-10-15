@@ -26,7 +26,10 @@ Policy gate (spec/02 "Policy gate at issuance"):
 
 Run closure copies flow_step into every bound manifest entry and the flow
 identity / trace id into the run subject; it refuses when bound step
-certificates disagree on either.
+certificates disagree on either. As of revision 2026-10-11 closure also
+writes, each independently and as reported by the runtime: `outcome` (a
+declared outcome of the resolved flow, else refused `outcome-undeclared`),
+`termination` with `terminated_at`, and per-step `via` (primary | on_fail).
 
 Canonicalization is RFC 8785 via the `rfc8785` library (shared with the
 verifier and the example generator).
@@ -86,6 +89,8 @@ DEC_VERSION = "0.2"
 TRUST_FORMAT = "dec-trust/0.2"
 ND_ORDER = {"ND0": 0, "ND1": 1, "ND2": 2, "ND3": 3}   # lower index = more deterministic
 REPLAYABLE = ("ND0", "ND1")
+TERMINATIONS = ("completed", "failed", "cancelled", "expired")
+DEFAULT_OUTCOMES = ("allow", "block", "clarify", "review", "error")   # flow.spec default when spec.outcomes is absent
 
 
 # ---------- canonicalization helpers (shared vocabulary with verifier) ----------
@@ -114,7 +119,8 @@ def now_iso() -> str:
 class PolicyError(Exception):
     """Raised when the issuance policy gate refuses to sign. `reason` is the
     machine-readable refusal reason (nd0-unregistered | model-missing |
-    flow-not-found | method-digest | class-upgrade | schema | run-binding)."""
+    flow-not-found | method-digest | class-upgrade | schema | run-binding |
+    outcome-undeclared)."""
 
     def __init__(self, reason: str, detail: str):
         super().__init__(f"{reason}: {detail}")
@@ -161,6 +167,13 @@ def declared_step(flow_doc: dict, step_id: str):
         if isinstance(s, dict) and s.get("id") == step_id:
             return s
     return None
+
+
+def declared_outcomes(flow_doc: dict) -> list:
+    """The flow's declared outcomes, or the companion validator's default set
+    when `spec.outcomes` is absent (the default is never materialized)."""
+    outcomes = (flow_doc.get("spec") or {}).get("outcomes")
+    return list(outcomes) if isinstance(outcomes, list) and outcomes else list(DEFAULT_OUTCOMES)
 
 
 # ---------- key custody ----------
@@ -446,10 +459,21 @@ class Authority:
             self.store.log("class_downgrade", **downgrade)
         return cert
 
-    def issue_run(self, run_id, agent_version) -> dict:
+    def issue_run(self, run_id, agent_version, *, outcome=None, termination=None, terminated_at=None,
+                  via=None) -> dict:
+        """Close the run. Revision 2026-10-11 keyword arguments, each optional
+        and reported by the runtime: `outcome` (must be a declared outcome of
+        the resolved flow for a flow-bound run — else refused
+        `outcome-undeclared`), `termination` (completed | failed | cancelled |
+        expired; `terminated_at` is written beside it, from the runtime's
+        report or this authority's clock), `via` ({step_id: primary |
+        on_fail}; when a dict is given every manifest entry carries `via`,
+        defaulting to primary). The authority records what the runtime
+        reports; it does not judge whether degrading or stopping was right."""
         _, head, certs = self._chains[run_id]
         subject = {"run_id": run_id}
         bound = [c for c in certs if "flow" in c["subject"]]
+        resolved = None
         if bound:
             flows = {(c["subject"]["flow"]["id"], c["subject"]["flow"]["version"]) for c in bound}
             if len(flows) != 1:
@@ -457,22 +481,45 @@ class Authority:
                                   + ", ".join(f"{i}@{v}" for i, v in sorted(flows)))
             fid, fver = next(iter(flows))
             subject["flow"] = {"id": fid, "version": fver}
+            if self.flows is not None and self.flows.get((fid, fver)) and len(self.flows[(fid, fver)]) == 1:
+                resolved = self.flows[(fid, fver)][0][1]
         traces = {c["subject"].get("trace_id") for c in certs if c["subject"].get("trace_id")}
         if len(traces) > 1:
             raise PolicyError("run-binding", "step certificates disagree on trace_id: " + ", ".join(sorted(traces)))
         if traces:
             subject["trace_id"] = next(iter(traces))
+        manifest = {"agent_version": agent_version}
+        if outcome is not None:
+            if resolved is not None:
+                allowed = declared_outcomes(resolved)
+                if outcome not in allowed:
+                    raise PolicyError("outcome-undeclared",
+                                      f"outcome '{outcome}' is not a declared outcome of "
+                                      f"{subject['flow']['id']}@{subject['flow']['version']} ({', '.join(allowed)})")
+            manifest["outcome"] = outcome
+        if termination is not None:
+            if termination not in TERMINATIONS:
+                raise PolicyError("schema", f"termination must be one of {TERMINATIONS}, not {termination!r}")
+            manifest["termination"] = termination
+            manifest["terminated_at"] = terminated_at or now_iso()
+        if via is not None:
+            bad = {k: v for k, v in via.items() if v not in ("primary", "on_fail")}
+            if bad:
+                raise PolicyError("schema", f"via must map step ids to primary | on_fail: {bad}")
         steps = []
         for c in certs:
             entry = {"step_id": c["subject"]["step_id"], "class": c["subject"]["class"],
                      "cert_digest": cert_digest(c)}
             if "flow" in c["subject"]:
                 entry["flow_step"] = c["subject"]["flow"]["step"]
+            if via is not None:
+                entry["via"] = via.get(c["subject"]["step_id"], "primary")
             steps.append(entry)
+        manifest["steps"] = steps
         run = {
             "dec_version": DEC_VERSION, "kind": "run",
             "subject": subject,
-            "manifest": {"agent_version": agent_version, "steps": steps},
+            "manifest": manifest,
             "head": head,
             "time_bounds": {"start": certs[0]["issued_at"], "end": certs[-1]["issued_at"]},
         }
@@ -485,8 +532,9 @@ class Authority:
             raise PolicyError("schema", f"run schema: {errs[0].message[:120]}")
         sig = prov.sign(jcs({k: v for k, v in run.items() if k != "signature"}))
         run["signature"] = {"alg": "Ed25519", "value": base64.b64encode(sig).decode()}
+        closure = {k: manifest[k] for k in ("outcome", "termination", "terminated_at") if k in manifest}
         self.store.log("run-closed", run_id=run_id, steps=len(steps), head=head,
-                       **({"flow": subject["flow"]} if "flow" in subject else {}))
+                       **({"flow": subject["flow"]} if "flow" in subject else {}), **closure)
         return run
 
 

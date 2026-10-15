@@ -48,8 +48,12 @@ def test_field_shapes_per_spec_01():
     run_subject = d["runCertificate"]["properties"]["subject"]
     assert set(run_subject["properties"]) == {"run_id", "flow", "trace_id"}
     entry = d["runCertificate"]["properties"]["manifest"]["properties"]["steps"]["items"]
-    assert set(entry["properties"]) == {"step_id", "class", "cert_digest", "flow_step"}
+    # revision 2026-10-11 (D11): + via; the Wave 2 set is otherwise unchanged
+    assert set(entry["properties"]) == {"step_id", "class", "cert_digest", "flow_step", "via"}
     assert "nd_class" not in entry["properties"]
+    manifest = d["runCertificate"]["properties"]["manifest"]
+    assert set(manifest["properties"]) == {"agent_version", "steps", "outcome", "termination", "terminated_at"}
+    assert manifest["required"] == ["agent_version", "steps"]
 
 
 def test_additional_properties_false_everywhere():

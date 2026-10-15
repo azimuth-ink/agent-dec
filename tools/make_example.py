@@ -65,6 +65,7 @@ from dec_authority import (Authority, AuthorityStore, cert_digest, jcs, sha,  # 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 IMAGE = sha(b"example-image")
 LIMITS_CHECK_SHA256 = "fad9362bcab1866e2e08bfb0f98c5a199b01b231ad13b855dcee86444e43d6b6"
+FLOW_ID, FLOW_VERSION = "quote-issue", "2.0.0"      # the canonical descriptor the flow-bound runs bind to
 REPLAY = {"type": "replay_recipe", "detail": {"runtime_constraints": "det-runtime-profile-1", "replay": "bit"}}
 DET_ENV = {"image_digest": IMAGE, "runtime": "det-runtime/1.4"}
 
@@ -144,8 +145,10 @@ class RunWriter:
         self.certs.append(cert)
         return cert
 
-    def close(self, run_id, agent_version):
-        run = self.auth.issue_run(run_id, agent_version)
+    def close(self, run_id, agent_version, **closure):
+        """`closure`: the revision 2026-10-11 keyword arguments of
+        Authority.issue_run (outcome, termination, terminated_at, via)."""
+        run = self.auth.issue_run(run_id, agent_version, **closure)
         dump(self.out / "run.dec.json", run)
         return run
 
@@ -176,12 +179,25 @@ def cargo_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> 
     return run_id
 
 
+def fl(step):
+    return {"id": FLOW_ID, "version": FLOW_VERSION, "step": step}
+
+
+S5_METHOD = {"ref": "prompts/quote-document", "version": "1.0.0", "digest": sha(b"prompt-template-quote-document-1.0.0")}
+GEN_ENV = {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
+           "model": {"id": "example-lm", "version": "2026-06",
+                     "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1024}}}
+S5_ATTEST = {"type": "conformance_report",
+             "detail": {"contract": "quote-document.v1", "suite_digest": sha(b"quote-document-golden-scenarios-v1"),
+                        "probes": {"runs": 5, "agreement": 0.96}, "freshness": "2026-10-01"}}
+
+
 def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
-    """Run 2: quote-issue@2.0.0, every step bound; run_id == trace_id."""
+    """Run 2: the flow-bound quote-issue run, every step bound; run_id ==
+    trace_id. The manifest records outcome allow, termination completed and
+    via primary on every entry (D11)."""
     w = RunWriter(auth, out)
     trace_id = secrets.token_hex(16)
-    def fl(step):
-        return {"id": "quote-issue", "version": "2.0.0", "step": step}
 
     def nd0(step, name, inputs, outputs):
         # run_id None -> run_id = trace_id (gate 2e); step_id None -> set from flow.step (gate 2b)
@@ -198,23 +214,45 @@ def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path
     # s4 — DECLARED ND0, methods/limits-check 3.1.0: digest checked against the flow at issuance (B5)
     nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
     # s5 — DECLARED ND2: document generation, attested (conformance report), never certified
-    w.step(None, None, "ND2",
-           {"ref": "prompts/quote-document", "version": "1.0.0", "digest": sha(b"prompt-template-quote-document-1.0.0")},
+    w.step(None, None, "ND2", S5_METHOD,
            {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
             "template": "quote-document.v1"},
            {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."},
-           {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
-            "model": {"id": "example-lm", "version": "2026-06",
-                      "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1024}}},
-           {"type": "conformance_report",
-            "detail": {"contract": "quote-document.v1", "suite_digest": sha(b"quote-document-golden-scenarios-v1"),
-                       "probes": {"runs": 5, "agreement": 0.96}, "freshness": "2026-10-01"}},
-           flow=fl("s5"), trace_id=trace_id)
+           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id)
     # s6 — runtime-assigned ND0: notification-envelope composition (undeclared); the send itself is outside
     #      the committed input->output boundary and the certificate claims nothing about it
     nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
         {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}})
-    run = w.close(trace_id, "quote-agent/1.0.0")
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run
+
+
+def degraded_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
+    """Variant (D11): s5 fails and the run takes its declared, latched on_fail
+    edge to s6 — the customer is notified without the rendered document. The
+    s5 attestation records the failed render (its committed output is the
+    error the component reported); s6 is reached via on_fail and the manifest
+    says so; outcome allow, termination completed. Convergent by declaration
+    (binding B9): the path used only declared edges."""
+    w = RunWriter(auth, out)
+    trace_id = secrets.token_hex(16)
+
+    def nd0(step, name, inputs, outputs):
+        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
+               flow=fl(step), trace_id=trace_id)
+
+    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}})
+    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
+    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
+    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
+    w.step(None, None, "ND2", S5_METHOD,
+           {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
+            "template": "quote-document.v1"},
+           {"error": "render-timeout", "document_id": None},
+           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id)
+    nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "none"},
+        {"envelope": {"to": "cust-4471", "document_id": "none", "channel": "email"}})
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={"s6": "on_fail"})
     return trace_id, w.certs, run
 
 
@@ -277,9 +315,12 @@ def main(argv=None):
         (out / "issuer-pubkey.pem").write_text(provider.public_pem())
 
         auth = Authority(store, registry, flow_registry=flows_dir)
+        fb = out / "flow-bound"
         run_id = cargo_run(auth, out, methods_dir)
-        trace_id, certs, run = flow_bound_run(auth, out / "flow-bound", methods_dir)
-        negative_run(out / "flow-bound", out / "flow-bound" / "negative", certs, run, provider)
+        trace_id, certs, run = flow_bound_run(auth, fb, methods_dir)
+        negative_run(fb, fb / "negative", certs, run, provider)
+        # each unit's variant from its own generator function: any one can be dropped alone
+        variants = [("D11 s5-degraded", fb / "variants" / "s5-degraded", degraded_run(auth, fb / "variants" / "s5-degraded", methods_dir))]
         downgrades = [e for e in store.log_entries() if e["event"] == "class_downgrade"]
         refusals = [e for e in store.log_entries() if e["event"] == "refused"]
     finally:
@@ -287,9 +328,11 @@ def main(argv=None):
 
     print(f"key {kid} (ephemeral, discarded); public key -> {out / 'issuer-pubkey.pem'}")
     print(f"run 1: {out}: cargo-load-margin run {run_id}: 3 step certificates + run certificate (no flow binding)")
-    print(f"run 2: {out / 'flow-bound'}: quote-issue@2.0.0 run {trace_id} (run_id == trace_id): "
+    print(f"run 2: {fb}: {FLOW_ID}@{FLOW_VERSION} run {trace_id} (run_id == trace_id): "
           f"6 step certificates + run certificate, all bound")
-    print(f"negative: {out / 'flow-bound' / 'negative'}: s4 bound to flow.step s3, chain re-closed")
+    print(f"negative: {fb / 'negative'}: s4 bound to flow.step s3, chain re-closed")
+    for label, path, (tid, _, _) in variants:
+        print(f"variant {label}: {path}: run {tid}")
     print(f"issuance log: {len(refusals)} refusal(s), {len(downgrades)} class_downgrade note(s)")
     return 0
 
