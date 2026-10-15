@@ -77,6 +77,9 @@ class Minter:
         (tmp / "issuer-pubkey.pem").write_text(self.provider.public_pem())
         self.pubkey = tmp / "issuer-pubkey.pem"
         self.auth = da.Authority(self.store, method_registry(), flow_registry=flows)
+        self.approver = da.MemoryKeyProvider("a-2026-10")                                   # H2: an approver's own key
+        self.approver_id = "approver:a.example"
+        self.store.register_approver(self.approver_id, self.approver.key_id, self.approver.public_pem())
         self.bundle = tmp / "trust-bundle.json"
         self.publish()
 
@@ -86,11 +89,22 @@ class Minter:
         self.bundle.write_text(json.dumps(self.store.trust_bundle(), indent=2))
         return self.bundle
 
-    def authorize(self, d, run_id, step_id, inputs, *, decision="allow", attempt=1, **kw):
+    def approve(self, d, inputs, *, provider=None, approver_id=None, not_before="2026-01-01T00:00:00Z",
+                not_after="2099-01-01T00:00:00Z", subject=None, intended=None):
+        """A human_approval attestation (H2) over `inputs`, written to
+        d/approvals/<digest hex>.json; returns (approval, (commitment, salt))
+        so the authorization and the step can reuse the commitment."""
+        ic, isalt = intended or da.salted_commitment(inputs)
+        doc = da.sign_approval(provider or self.approver, approver_id or self.approver_id, ic, not_before, not_after, subject)
+        (d / "approvals").mkdir(exist_ok=True)
+        dump(d / "approvals" / f"{da.cert_digest(doc).split(':', 1)[1]}.json", doc)
+        return doc, (ic, isalt)
+
+    def authorize(self, d, run_id, step_id, inputs, *, decision="allow", attempt=1, intended=None, **kw):
         """Authorization evidence through the authority (H1); returns the
         record and the (commitment, salt) the step must reuse as its inputs.
         File named authorization-<sid>[.attempt-n][.<decision>].dec.json."""
-        ic, isalt = da.salted_commitment(inputs)
+        ic, isalt = intended or da.salted_commitment(inputs)
         rec = self.auth.authorize_step(run_id, step_id, decision=decision, policy_version=POLICY_VERSION,
                                        intended_inputs=ic, attempt=attempt, **kw)
         sid = rec["subject"]["step_id"]

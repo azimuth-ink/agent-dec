@@ -32,6 +32,10 @@ Exercises spec/02-issuing-authority.md end-to-end in a temp directory:
        inputs differ from the allow's intended inputs; the policy-decision
        record is signed by the policy authority's key (a second key in the
        same process) and the bundle publishes it as policy_authorities[]
+     - (H2) a decision citing an approval signed with an issuing key is
+       REFUSED (sod-violation), so is one whose approval commits to other
+       inputs (approval-payload-mismatch); an approval signed with a
+       registered approver key is cited and the run verifies from the bundle
      - (H4) completion evidence is chained after an effect step; attempt 2
        after an `unknown` completion is REFUSED (retry-without-reconciliation)
        until a `reconciled` completion exists; closing over a missing
@@ -311,6 +315,44 @@ def main():
         write_step(eff_dir, c6, s6_in, isalt, s6_out, osalt)
         expect("s6 accepted after the matching allow (chain: authorization 1, certificate 2)",
                c6["chain"]["position"] == 2 and c6["inputs"]["commitment"] == allow["intended_inputs"]["commitment"])
+
+        # 4a' (H2): a human_approval is an input the decision may cite — verified against approvers[] before
+        #           chaining (gate 2g): the approver's own key, never an issuing key; same intended action
+        from dec_authority import MemoryKeyProvider, sign_approval
+        approver = MemoryKeyProvider("a-demo")
+        store.register_approver("approver:demo.example", approver.key_id, approver.public_pem())
+        publish()
+        i8 = {"customer_ref": "c-8", "document_id": "d-8"}; ic8, isalt8 = salted_commitment(i8)
+        ok_appr = sign_approval(approver, "approver:demo.example", ic8, "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z")
+        refused("decision citing an approval signed with the authority's own key (B11)", "sod-violation",
+                lambda: auth.authorize_step("r-appr", "s6", decision="allow", policy_version=sha(b"policy-v1"), intended_inputs=ic8,
+                                            idempotency_key=key, attempt=1,
+                                            approval=sign_approval(store.provider(), "operator.example", ic8,
+                                                                   "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z")))
+        refused("decision citing an approval for other inputs (B15)", "approval-payload-mismatch",
+                lambda: auth.authorize_step("r-appr", "s6", decision="allow", policy_version=sha(b"policy-v1"),
+                                            intended_inputs=salted_commitment({"x": 1})[0], idempotency_key=key, attempt=1,
+                                            approval=ok_appr))
+        appr_dir = tmp / "runAppr"; appr_dir.mkdir(); (appr_dir / "approvals").mkdir()
+        rec_a = auth.authorize_step("r-appr", "s6", decision="allow", policy_version=sha(b"policy-v1"), intended_inputs=ic8,
+                                    idempotency_key=key, attempt=1, approval=ok_appr)
+        (appr_dir / "authorization-s6.dec.json").write_text(json.dumps(rec_a, indent=2, sort_keys=True))
+        (appr_dir / "approvals" / f"{sha(me.jcs(ok_appr))[7:]}.json").write_text(json.dumps(ok_appr, indent=2, sort_keys=True))
+        o8 = {"envelope": {"to": "c-8", "document_id": "d-8", "channel": "email"}}; oc8, osalt8 = salted_commitment(o8)
+        c8 = auth.issue_step("r-appr", "s6", "ND0", method("notification-envelope-1.0.0"), ic8, oc8, DET_ENV, REPLAY,
+                             effect=True, idempotency_key=key, attempt=1)
+        write_step(appr_dir, c8, i8, isalt8, o8, osalt8)
+        auth.complete_step("r-appr", "s6", status="completed", outputs_commitment=salted_commitment({"ok": True})[0],
+                           idempotency_key=key, attempt=1)
+        (appr_dir / "completion-s6.dec.json").write_text(json.dumps(auth._members("r-appr")[-1], indent=2, sort_keys=True))
+        run_a = auth.issue_run("r-appr", "demo/1", outcome="allow", termination="completed")
+        (appr_dir / "run.dec.json").write_text(json.dumps(run_a, indent=2, sort_keys=True))
+        rc, out = verify(appr_dir, bundle)
+        expect("approval-citing run verifies from the bundle (approvers[] resolved; B11, B15, window checked); no finding",
+               rc == 0 and "approval           s6  approver=approver:demo.example/a-demo" in out and "FINDING" not in out
+               and "(b) approval checked on 1 decision(s)" in out)
+        expect("trust bundle carries approvers[] disjoint from keys[] and policy_authorities[]",
+               json.loads(bundle.read_text())["approvers"][0]["key_id"] == "a-demo")
 
         # 4b (H4): completion evidence and attempts — complete_step chains a completion after an effect step;
         #          attempt 2 after an `unknown` completion is REFUSED until a `reconciled` completion exists

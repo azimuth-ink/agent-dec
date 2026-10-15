@@ -59,8 +59,8 @@ import tempfile
 
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from dec_authority import (Authority, AuthorityStore, cert_digest, jcs, sha,  # noqa: E402
-                           salted_commitment)
+from dec_authority import (Authority, AuthorityStore, MemoryKeyProvider, cert_digest, jcs, sha,  # noqa: E402
+                           salted_commitment, sign_approval)
 from verify_dec import resolve_pointer  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -183,6 +183,24 @@ class RunWriter:
         dump(path, member)
         self.members.append((path.name, member))
 
+    def intend(self, step_id: str, in_payload, attempt=1) -> dict:
+        """Commit to an effect step's intended inputs once: the approval (H2),
+        the authorization (H1) and the step certificate carry the same
+        commitment under the same salt."""
+        if (step_id, attempt) not in self._intended:
+            self._intended[(step_id, attempt)] = salted_commitment(in_payload)
+        return self._intended[(step_id, attempt)][0]
+
+    def approve(self, step_id, in_payload, approver, approver_id, *, not_before, not_after, attempt=1, subject=None):
+        """A human_approval attestation (H2) signed with the approver's own
+        key, committing to the intended action (the step's input payload);
+        written beside the chain as approvals/<digest hex>.json, where
+        decision.approval_ref will point."""
+        doc = sign_approval(approver, approver_id, self.intend(step_id, in_payload, attempt), not_before, not_after, subject)
+        (self.out / "approvals").mkdir(exist_ok=True)
+        dump(self.out / "approvals" / f"{cert_digest(doc).split(':', 1)[1]}.json", doc)
+        return doc
+
     def authorize(self, run_id, step_id, in_payload, *, decision="allow", policy_version=None, attempt=1, **kw):
         """Authorization evidence before an effect step (H1): the intended
         action's inputs are committed here (the same commitment and salt the
@@ -191,12 +209,11 @@ class RunWriter:
         key. `decision` allow | deny; `kw`: the other Authority.authorize_step
         keyword arguments (reason, limits, expiry, approval, flow, trace_id,
         idempotency_key, ...)."""
-        in_c, in_salt = salted_commitment(in_payload)
+        sid = step_id or (kw.get("flow") or {}).get("step")
+        in_c = self.intend(sid, in_payload, attempt)
         rec = self.auth.authorize_step(run_id, step_id, decision=decision,
                                        policy_version=policy_version or POLICY_VERSION, intended_inputs=in_c,
                                        attempt=attempt, **kw)
-        sid = rec["subject"]["step_id"]
-        self._intended[(sid, attempt)] = (in_c, in_salt)
         self._write(rec, unique(self.out / f"authorization-{step_stem(sid, attempt)}.dec.json", decision,
                                 str(rec["chain"]["position"])))
         return rec
@@ -453,6 +470,100 @@ def reconciled_variant(auth: Authority, out: pathlib.Path, methods_dir: pathlib.
     return trace_id, w.certs, run, w
 
 
+APPROVER_ID = "approver:a.example"
+
+
+def approval_window():
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    return ((now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
+def approval_variant(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path, approver) -> tuple:
+    """Variant (H2) — variants/s6-approval/ — s6's authorization cites a
+    human_approval attestation: the approver signed, with their own key
+    (approvers[] in the trust bundle), the intended action with the same
+    commitment the authorization and the certificate carry; the decision
+    record references it by digest (approval_ref) and the attestation sits
+    beside the chain under approvals/. The approval is an input to the
+    decision, never a substitute for it."""
+    w = RunWriter(auth, out)
+    trace_id = secrets.token_hex(16)
+    common_steps(w, trace_id, methods_dir)
+    nb, na = approval_window()
+    appr = w.approve("s6", S6_INPUTS, approver, APPROVER_ID, not_before=nb, not_after=na,
+                     subject={"run_id": trace_id, "flow": fl("s6")})
+    s6_effect(w, trace_id, methods_dir, approval=appr, reason="approved by " + APPROVER_ID)
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run, w
+
+
+def forge_authorization(f, template: dict, approval: dict, in_c: dict) -> dict:
+    """A decision record citing `approval` for intended inputs `in_c`, chained
+    and signed around gate 2g with the policy key (negatives only)."""
+    rec = json.loads(json.dumps(template))
+    rec["decision"]["approval_ref"] = cert_digest(approval)
+    rec["decision"]["decision_id"] = "d-" + secrets.token_hex(6)
+    rec["intended_inputs"] = in_c
+    (f.out / "approvals").mkdir(exist_ok=True)
+    dump(f.out / "approvals" / f"{cert_digest(approval).split(':', 1)[1]}.json", approval)
+    return f.add(rec, "authorization-s6.dec.json", "authorization")
+
+
+def negative_sod(auth: Authority, base, out: pathlib.Path, providers: dict, methods_dir: pathlib.Path):
+    """Negative (H2) — negative/sod-violation/ — the approval is signed with
+    the certificate's own issuer key (the authority's keys[] key, not an
+    approver's): separation of duties broken. The approval-citing decision
+    record is signed around gate 2g (the authority would refuse it:
+    sod-violation); certificate, completion and run certificate go through
+    the gate. The verifier must report exactly `sod-violation` and nothing
+    else."""
+    f = Forge(auth, base, out, providers)
+    w = f.keep("step-s5.dec.json")
+    trace_id = f.run_id
+    key = base.certs[-1]["subject"]["idempotency_key_commitment"]
+    in_c, in_salt = salted_commitment(S6_INPUTS)
+    nb, na = approval_window()
+    appr = sign_approval(providers["step"], "operator.example", in_c, nb, na, {"run_id": trace_id, "flow": fl("s6")})
+    template = next(m for _, m in base.members if m.get("kind") == "authorization")
+    forge_authorization(f, template, appr, in_c)
+    w._intended[("s6", 1)] = (in_c, in_salt)
+    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"), S6_INPUTS, S6_OUTPUTS,
+           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=key, attempt=1)
+    s6_completions(w, trace_id, key, 1, ("completed",))
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run, w
+
+
+def negative_payload(auth: Authority, base, out: pathlib.Path, providers: dict, methods_dir: pathlib.Path,
+                     approver):
+    """Negative (H2) — negative/approval-payload-mismatch/ — the input changed
+    after approval: the approver approved the notification for one document
+    (intended action A); the decision record, signed around gate 2g (the
+    authority would refuse it: approval-payload-mismatch), cites that
+    approval but commits to different intended inputs (B), and the step ran
+    with B. Time-of-check/time-of-use, visible in the chain. The verifier
+    must report exactly `approval-payload-mismatch` and nothing else."""
+    f = Forge(auth, base, out, providers)
+    w = f.keep("step-s5.dec.json")
+    trace_id = f.run_id
+    key = base.certs[-1]["subject"]["idempotency_key_commitment"]
+    nb, na = approval_window()
+    approved_c, _ = salted_commitment(S6_INPUTS)                                    # A: what the approver saw
+    appr = sign_approval(approver, APPROVER_ID, approved_c, nb, na, {"run_id": trace_id, "flow": fl("s6")})
+    changed = {"customer_ref": "cust-4471", "document_id": "doc-9f00"}                # B: what ran
+    in_c, in_salt = salted_commitment(changed)
+    template = next(m for _, m in base.members if m.get("kind") == "authorization")
+    forge_authorization(f, template, appr, in_c)
+    w._intended[("s6", 1)] = (in_c, in_salt)
+    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"), changed,
+           {"envelope": {"to": "cust-4471", "document_id": "doc-9f00", "channel": "email"}},
+           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=key, attempt=1)
+    s6_completions(w, trace_id, key, 1, ("completed",))
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run, w
+
+
 def negative_claim(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
     """Negative (H5) — negative/claim-commitment-mismatch/ — the s5 claims
     manifest carries a wrong commitment on its value claim (a `/decision` the
@@ -624,6 +735,8 @@ def main(argv=None):
         kid = store.init("operator.example")
         pkid = store.init_policy_authority("policy.operator.example")      # H1: the policy authority's key
         provider, policy_provider = store.provider(), store.policy_provider()
+        approver = MemoryKeyProvider("a-2026-10")                          # H2: the approver's own key (ephemeral)
+        store.register_approver(APPROVER_ID, approver.key_id, approver.public_pem())
         (out / "issuer-pubkey.pem").write_text(provider.public_pem())
 
         auth = Authority(store, registry, flow_registry=flows_dir)
@@ -637,12 +750,18 @@ def main(argv=None):
         variants = [("D11 s5-degraded", fb / "variants" / "s5-degraded", degraded_run(auth, fb / "variants" / "s5-degraded", methods_dir))]
         rec = reconciled_variant(auth, fb / "variants" / "s6-reconciled", methods_dir)
         variants.append(("H4 s6-reconciled", fb / "variants" / "s6-reconciled", rec))
+        variants.append(("H2 s6-approval", fb / "variants" / "s6-approval",
+                         approval_variant(auth, fb / "variants" / "s6-approval", methods_dir, approver)))
         negatives = [("H4 retry-without-reconciliation", fb / "negative" / "retry-without-reconciliation",
                       negative_retry(auth, rec[3], fb / "negative" / "retry-without-reconciliation", providers, methods_dir)),
                      ("H5 claim-commitment-mismatch", fb / "negative" / "claim-commitment-mismatch",
                       negative_claim(auth, fb / "negative" / "claim-commitment-mismatch", methods_dir)),
                      ("H1 effect-without-authorization", fb / "negative" / "effect-without-authorization",
-                      negative_deny(auth, fb_writer, fb / "negative" / "effect-without-authorization", providers, methods_dir))]
+                      negative_deny(auth, fb_writer, fb / "negative" / "effect-without-authorization", providers, methods_dir)),
+                     ("H2 sod-violation", fb / "negative" / "sod-violation",
+                      negative_sod(auth, fb_writer, fb / "negative" / "sod-violation", providers, methods_dir)),
+                     ("H2 approval-payload-mismatch", fb / "negative" / "approval-payload-mismatch",
+                      negative_payload(auth, fb_writer, fb / "negative" / "approval-payload-mismatch", providers, methods_dir, approver))]
         # the trust bundle verifiers need: keys[] (step certificates, completions, run certificates) and
         # policy_authorities[] (authorization evidence); written last, after every key exists
         dump(out / "trust-bundle.json", store.trust_bundle())
@@ -651,7 +770,7 @@ def main(argv=None):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)   # the ephemeral key dies here
 
-    print(f"keys {kid} (authority) and {pkid} (policy authority), ephemeral, discarded; "
+    print(f"keys {kid} (authority), {pkid} (policy authority) and {approver.key_id} (approver), ephemeral, discarded; "
           f"public keys -> {out / 'issuer-pubkey.pem'}, {out / 'trust-bundle.json'}")
     print(f"run 1: {out}: cargo-load-margin run {run_id}: 3 step certificates + run certificate (no flow binding)")
     print(f"run 2: {fb}: {FLOW_ID}@{FLOW_VERSION} run {trace_id} (run_id == trace_id): "

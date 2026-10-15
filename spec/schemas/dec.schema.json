@@ -2,12 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://azimuth.ink/schemas/dec/v0.2/dec.schema.json",
   "title": "Deterministic Execution Certificate v0.2",
-  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading); artifact kind completion (completion evidence after an effect step; status completed | failed | unknown | reconciled), subject.idempotency_key_commitment and subject.attempt_id on step certificates, manifest.steps[].completion {status: none, reason} (bindings B10, B17); method.kind artifact | hosted (default artifact) with evidence type configuration_record (replay none; hosted is never ND0); claims[] on step certificates and attestations (the claims manifest; binding B8, verifier step 1c); artifact kind authorization (the policy-decision record issued before an effect step, signed by a policy_authorities[] key; bindings B10, B16). A document validates as exactly one of stepCertificate | runCertificate | authorizationEvidence | completionEvidence. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
+  "description": "Step and run certificates for hybrid LLM-agent workflows. A document validates as exactly one of stepCertificate | runCertificate. dec_version \"0.2\" is current; \"0.1\" certificates remain valid (verifiers accept them with a warning) and carry no flow or trace binding. v0.2 adds, all optional: stepCertificate.subject.flow {id, version, step} and subject.trace_id; runCertificate.subject.flow {id, version} and subject.trace_id; runCertificate.manifest.steps[].flow_step. Consistency rules FB1-FB4 between these fields are specified in spec/01-certificate-format.md and checked by the verifier (step 1b), not by this schema. Revision 2026-10-11 (within dec_version \"0.2\", every field optional, each an independent unit): run manifest outcome, termination, terminated_at and per-step via (declared degradation; binding B9 is the verifier's conformance reading); artifact kind completion (completion evidence after an effect step; status completed | failed | unknown | reconciled), subject.idempotency_key_commitment and subject.attempt_id on step certificates, manifest.steps[].completion {status: none, reason} (bindings B10, B17); method.kind artifact | hosted (default artifact) with evidence type configuration_record (replay none; hosted is never ND0); claims[] on step certificates and attestations (the claims manifest; binding B8, verifier step 1c); artifact kind authorization (the policy-decision record issued before an effect step, signed by a policy_authorities[] key; bindings B10, B16); attestation type human_approval (kind attestation, signed by an approvers[] key, referenced by decision.approval_ref; bindings B11, B15). A document validates as exactly one of stepCertificate | runCertificate | authorizationEvidence | completionEvidence | humanApproval. Canonical form for digests and signing: JSON Canonicalization Scheme (RFC 8785), produced by an RFC 8785 library in the reference tooling. Digest of a certificate = sha256 over the canonical form of the SIGNED certificate; the signature itself is computed over the canonical form WITHOUT the signature field.",
   "oneOf": [
     { "$ref": "#/$defs/stepCertificate" },
     { "$ref": "#/$defs/runCertificate" },
     { "$ref": "#/$defs/authorizationEvidence" },
-    { "$ref": "#/$defs/completionEvidence" }
+    { "$ref": "#/$defs/completionEvidence" },
+    { "$ref": "#/$defs/humanApproval" }
   ],
   "$defs": {
     "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
@@ -294,6 +295,41 @@
         "signature": { "$ref": "#/$defs/signature" }
       },
       "description": "Authorization evidence (revision 2026-10-11): a policy-decision record issued before an effect step executes, signed by a policy authority key, chained like a step certificate (binding B10: it precedes the step certificate with the same idempotency_key_commitment and attempt_id)."
+    },
+    "humanApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dec_version", "kind", "type", "intended_action", "validity", "issuer", "issued_at", "signature"],
+      "properties": {
+        "dec_version": { "const": "0.2" },
+        "kind": { "const": "attestation" },
+        "type": { "const": "human_approval" },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "run_id": { "$ref": "#/$defs/runId", "description": "May be absent for an approval given before the run exists." },
+            "flow": { "$ref": "#/$defs/stepFlowBinding" },
+            "task_grant_commitment": { "$ref": "#/$defs/sha256" }
+          },
+          "description": "The run, declared step and grant the approval is given for, when known at approval time."
+        },
+        "intended_action": { "$ref": "#/$defs/commitment", "description": "Commitment to the intended action — operation, target, material parameters, resource version — as the effect step's input payload, under the step's scheme and salt, so that it equals the step certificate's inputs.commitment when the action is unchanged (binding B15)." },
+        "validity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["not_before", "not_after"],
+          "properties": {
+            "not_before": { "$ref": "#/$defs/rfc3339" },
+            "not_after": { "$ref": "#/$defs/rfc3339" }
+          },
+          "description": "The window within which the approval may be cited; the effect step's issued_at MUST fall inside it (verifier: authorization-expired)."
+        },
+        "issuer": { "$ref": "#/$defs/issuer", "description": "The approver; key_id resolves in the trust bundle's approvers[], never in keys[] (binding B11, separation of duties)." },
+        "issued_at": { "$ref": "#/$defs/rfc3339" },
+        "signature": { "$ref": "#/$defs/signature" }
+      },
+      "description": "Attestation type human_approval (revision 2026-10-11): approver A approved an intended action with commitment C, valid from/until. Signed by the approver's own key. NOT a chain member: referenced by its sign-then-digest sha256 from authorization evidence (decision.approval_ref) and supplied beside the chain (approvals/<digest hex>.json). An input a policy decision may cite, never an authorization by itself."
     },
     "completionEvidence": {
       "type": "object",

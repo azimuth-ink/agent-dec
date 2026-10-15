@@ -34,6 +34,15 @@ Policy gate (spec/02 "Policy gate at issuance"):
       with the policy authority's key (a second key held by the same
       process: AuthorityStore.init_policy_authority(); published in the trust
       bundle as policy_authorities[]).
+  2g. approvals (revision 2026-10-11) — before chaining a decision record
+      that cites a human_approval (authorize_step(..., approval=<doc>)), the
+      attestation must verify against a registered approver key that is not
+      an issuing key (`sod-violation`, binding B11), commit to the same
+      intended inputs (`approval-payload-mismatch`, binding B15) and be
+      within its validity window (`authorization-expired`); the authority
+      holds no method_correctness attestations, so that inequality is
+      unchecked. AuthorityStore.register_approver() records the public half
+      of an approver's own key for the bundle's approvers[].
   2k. claims (revision 2026-10-11) — claims[] is copied verbatim after schema
       validation; reference integrity is the verifier's step 1c.
   2j. hosted methods (revision 2026-10-11) — method.kind hosted: ND0 is
@@ -71,6 +80,7 @@ CLI:
   dec_authority.py revoke         --dir .dec-authority --key-id k-2026-07
   dec_authority.py register-flows --dir .dec-authority --id flows.operator.example --ref flows/ [--public-key-pem FILE]
   dec_authority.py init-policy-authority --dir .dec-authority --issuer-id policy.operator.example
+  dec_authority.py register-approver --dir .dec-authority --id approver:a.example --key-id a-2026-10 --public-key-pem FILE
   dec_authority.py trust-bundle   --dir .dec-authority [--out trust-bundle.json]
   dec_authority.py status         --dir .dec-authority
 """
@@ -151,7 +161,8 @@ class PolicyError(Exception):
     flow-not-found | method-digest | class-upgrade | schema | run-binding |
     outcome-undeclared | retry-without-reconciliation | attempts-exceeded |
     completion-unmatched | completion-missing | hosted-method |
-    effect-without-authorization)."""
+    effect-without-authorization | sod-violation | approval-payload-mismatch |
+    authorization-expired)."""
 
     def __init__(self, reason: str, detail: str):
         super().__init__(f"{reason}: {detail}")
@@ -238,6 +249,47 @@ class FileKeyProvider(KeyProvider):
         return self._key.public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
         ).decode()
+
+
+class MemoryKeyProvider(KeyProvider):
+    """An Ed25519 key held in memory — for an approver's own key in the
+    example generator and the tests (an approver signs with a key the
+    operator never holds; the trust bundle carries only its public half).
+    Never for an issuing authority."""
+
+    def __init__(self, key_id: str, key=None):
+        self._key = key or Ed25519PrivateKey.generate()
+        self._key_id = key_id
+
+    @property
+    def key_id(self) -> str:
+        return self._key_id
+
+    def sign(self, data: bytes) -> bytes:
+        return self._key.sign(data)
+
+    def public_pem(self) -> str:
+        return self._key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        ).decode()
+
+
+def sign_approval(provider: KeyProvider, approver_id: str, intended_action: dict, not_before: str, not_after: str,
+                  subject: dict | None = None) -> dict:
+    """Build and sign a `human_approval` attestation with the approver's own
+    key (spec/01 "Human approval"): the claim that approver A approved the
+    intended action with commitment C, valid from/until. Not a chain member;
+    referenced by its sign-then-digest sha256 (cert_digest) from
+    authorization evidence."""
+    doc = {"dec_version": DEC_VERSION, "kind": "attestation", "type": "human_approval",
+           "intended_action": intended_action,
+           "validity": {"not_before": not_before, "not_after": not_after},
+           "issuer": {"id": approver_id, "key_id": provider.key_id}, "issued_at": now_iso()}
+    if subject:
+        doc["subject"] = subject
+    sig = provider.sign(jcs(doc))
+    doc["signature"] = {"alg": "Ed25519", "value": base64.b64encode(sig).decode()}
+    return doc
 
 
 class AuthorityStore:
@@ -331,6 +383,23 @@ class AuthorityStore:
             raise SystemExit("no policy authority configured")
         return pa["id"]
 
+    # -- approvers (revision 2026-10-11): the public half of each approver's own key --
+    def register_approver(self, approver_id: str, key_id: str, public_key_pem: str, not_before: str | None = None):
+        """Record an approver's key for the trust bundle's approvers[] (the
+        private key stays with the approver). The class is disjoint from
+        keys[] by key id, which is what makes B11 checkable."""
+        state = self._load()
+        if key_id in state["keys"] or key_id in ((state.get("policy_authority") or {}).get("keys") or {}):
+            raise SystemExit(f"approver key id {key_id} collides with an issuing key (classes are disjoint by key id)")
+        approvers = [a for a in state.get("approvers", []) if (a["id"], a["key_id"]) != (approver_id, key_id)]
+        approvers.append({"id": approver_id, "key_id": key_id, "alg": "Ed25519", "public_key_pem": public_key_pem,
+                          "not_before": not_before or now_iso(), "status": "active"})
+        state["approvers"] = approvers
+        self._save(state)
+
+    def approvers(self) -> list:
+        return copy.deepcopy(self._load().get("approvers", []))
+
     @property
     def issuer_id(self) -> str:
         return self._load()["issuer_id"]
@@ -351,6 +420,8 @@ class AuthorityStore:
         bundle = {"format": TRUST_FORMAT, "issuer": {"id": state["issuer_id"]}, "keys": keys}
         if state.get("flow_registries"):
             bundle["flow_registries"] = copy.deepcopy(state["flow_registries"])
+        if state.get("approvers"):
+            bundle["approvers"] = copy.deepcopy(state["approvers"])
         pa = state.get("policy_authority")
         if pa and pa.get("keys"):
             bundle["policy_authorities"] = []
@@ -647,6 +718,48 @@ class Authority:
             self.store.log("class_downgrade", **downgrade)
         return cert
 
+    # -- policy gate: approvals cited by a decision record (spec/02 item 2g) --
+    def _gate_approval(self, approval: dict, intended_inputs: dict):
+        """B11 and B15 before chaining a record with approval_ref: the
+        attestation validates, verifies against a registered approver key
+        whose id is not an issuing key (the step certificate's or the policy
+        authority's — any `method_correctness` attester is unchecked: the
+        authority holds none), its intended-action commitment equals the
+        requested intended inputs, and its validity window contains now. An
+        approval is validated as an input; never accepted in place of a
+        decision."""
+        probe = copy.deepcopy(approval)
+        errs = list(_VALIDATOR.iter_errors(probe))
+        if errs or approval.get("kind") != "attestation" or approval.get("type") != "human_approval":
+            e = best_match(errs) if errs else None
+            raise PolicyError("schema", "approval_ref must name a human_approval attestation"
+                              + (f" ({e.json_path}: {e.message[:80]})" if e else ""))
+        state = self.store._load()
+        kid = approval["issuer"]["key_id"]
+        issuing = set(state["keys"]) | set(((state.get("policy_authority") or {}).get("keys") or {}))
+        if kid in issuing:
+            raise PolicyError("sod-violation", f"approval signed with issuing key {kid}: an approver key is never the key "
+                              "that issues the step certificate or the decision record (binding B11)")
+        entry = next((a for a in state.get("approvers", []) if (a["id"], a["key_id"]) == (approval["issuer"]["id"], kid)), None)
+        if entry is None or entry.get("status") == "revoked":
+            raise PolicyError("sod-violation", f"approval key {approval['issuer']['id']}/{kid} is not a registered approver")
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+        from cryptography.exceptions import InvalidSignature
+        try:
+            load_pem_public_key(entry["public_key_pem"].encode()).verify(
+                base64.b64decode(approval["signature"]["value"]), jcs({k: v for k, v in approval.items() if k != "signature"}))
+        except (InvalidSignature, ValueError):
+            raise PolicyError("sod-violation", f"approval signature does not verify against approver key {kid}")
+        if approval["intended_action"]["commitment"] != intended_inputs["commitment"]:
+            raise PolicyError("approval-payload-mismatch",
+                              f"approval commits to intended action {approval['intended_action']['commitment'][:19]}… but "
+                              f"the requested intended inputs are {intended_inputs['commitment'][:19]}… (binding B15: a "
+                              "changed input requires a new approval)")
+        now = now_iso()
+        v = approval["validity"]
+        if not (v["not_before"] <= now <= v["not_after"]):
+            raise PolicyError("authorization-expired", f"approval validity {v['not_before']}..{v['not_after']} excludes {now}")
+
     def authorize_step(self, run_id, step_id, *, decision, policy_version, intended_inputs, decision_id=None,
                        as_of=None, reason=None, limits=None, expiry=None, approval=None,
                        flow=None, trace_id=None, idempotency_key=None, attempt=None) -> dict:
@@ -685,6 +798,7 @@ class Authority:
             if expiry is not None:
                 record["expiry"] = expiry
             if approval is not None:
+                self._gate_approval(approval, intended_inputs)                                   # 2g
                 record["approval_ref"] = cert_digest(approval)
             position, prev, _ = self._chains.get(run_id, (1, "genesis", []))
             member = {"dec_version": DEC_VERSION, "kind": "authorization", "subject": subject,
@@ -844,11 +958,16 @@ class Authority:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("init", "rotate", "revoke", "register-flows", "init-policy-authority", "trust-bundle", "status"):
+    for name in ("init", "rotate", "revoke", "register-flows", "init-policy-authority", "register-approver",
+                 "trust-bundle", "status"):
         s = sub.add_parser(name)
         s.add_argument("--dir", default=".dec-authority")
         if name in ("init", "init-policy-authority"):
             s.add_argument("--issuer-id", required=True)
+        if name == "register-approver":
+            s.add_argument("--id", required=True, help="approver id, e.g. approver:a.example")
+            s.add_argument("--key-id", required=True, help="the approver's key id (never an issuing key id)")
+            s.add_argument("--public-key-pem", required=True, help="PEM file: the public half of the approver's own key")
         if name == "revoke":
             s.add_argument("--key-id", required=True)
         if name == "register-flows":
@@ -874,6 +993,9 @@ def main(argv=None):
     elif args.cmd == "init-policy-authority":
         kid = store.init_policy_authority(args.issuer_id)
         print(f"policy authority '{args.issuer_id}': key {kid} (published as policy_authorities[])")
+    elif args.cmd == "register-approver":
+        store.register_approver(args.id, args.key_id, pathlib.Path(args.public_key_pem).read_text())
+        print(f"registered approver '{args.id}' key {args.key_id} (published as approvers[])")
     elif args.cmd == "trust-bundle":
         bundle = json.dumps(store.trust_bundle(), indent=2)
         (pathlib.Path(args.out).write_text(bundle) if args.out else print(bundle))
@@ -890,6 +1012,8 @@ def main(argv=None):
         pa = s.get("policy_authority")
         if pa:
             print(f"  policy authority {pa['id']}; active {pa['active_key_id']}")
+        for a in s.get("approvers", []):
+            print(f"  approver {a['id']} key {a['key_id']} ({a['status']})")
     return 0
 
 

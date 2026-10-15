@@ -50,6 +50,16 @@ Implements the verification procedure from the companion paper (§5):
             not before issued_at, else `authorization-expired`; with the
             declaration's max_decision_age_s, as_of is within that age of
             issued_at (B16), else `authorization-stale`, UNCHECKED without it.
+        (b) approval: when the decision cites a human_approval, the
+            attestation is supplied (approvals/<digest hex>.json beside the
+            chain, or --approvals), its digest matches approval_ref, it
+            verifies against an approvers[] key whose id is not an issuing
+            key id (B11), else `sod-violation`; its intended_action
+            commitment equals the certificate's inputs.commitment (B15),
+            else `approval-payload-mismatch`; the certificate's issued_at
+            lies within its validity window, else `authorization-expired`;
+            UNCHECKED without an approvals directory; the method_correctness
+            inequality is UNCHECKED (no such attestations are inputs).
         (d) completion and attempts: a kind: completion member follows the
             certificate with the same key and attempt, or the manifest entry
             records completion: {status: none, reason} (B10) — neither is the
@@ -782,11 +792,13 @@ def main(argv=None):
                     help="directory of *.flow.yaml (repeatable); enables the registry half of step 1b and the conformance reading")
     ap.add_argument("--disclosure", help="directory of <step>-inputs.json / <step>-outputs.json (attempt n > 1: <step>.attempt-<n>-…); an outputs file's optional fields {<pointer>: <salt>} lets path-level claims be checked (default: <dir>/disclosure)")
     ap.add_argument("--methods", help="directory of method artifacts for ND0 replay (default: <dir>/methods, else examples/methods)")
+    ap.add_argument("--approvals", help="directory of human_approval attestations named <sha256 hex>.json, as decision.approval_ref names them (default: <dir>/approvals); absent: approval checks UNCHECKED")
     ap.add_argument("--require-convergent", action="store_true",
                     help="exit 2 when the conformance reading is not convergent (evidence verdict unchanged)")
     args = ap.parse_args(argv)
     ex = pathlib.Path(args.dir)
     disclose = pathlib.Path(args.disclosure) if args.disclosure else ex / "disclosure"
+    approvals_dir = pathlib.Path(args.approvals) if args.approvals else ex / "approvals"
     if args.methods:
         methods_dir = pathlib.Path(args.methods)
     else:
@@ -1189,6 +1201,7 @@ def main(argv=None):
     max_age = (flow_doc.get("spec") or {}).get("max_decision_age_s") if flow_doc is not None else None
     if effect_steps:
         parts = []
+        cited = {}                                             # effect certificate file -> (file, record) found in (a)
         # (a) authorization (binding B10 first half, B16)
         stale_checked = 0
         for p, c in effect_steps:
@@ -1203,6 +1216,7 @@ def main(argv=None):
                 continue
             q, rec = mine[-1]                                  # the nearest preceding decision for this action
             dec = rec["decision"]
+            cited[p.name] = (q, rec)
             if dec["decision"] != "allow":
                 finding("effect-without-authorization", p.name,
                         f"the nearest preceding decision for {sid} ({q.name}) is deny"
@@ -1231,6 +1245,59 @@ def main(argv=None):
         parts.append(f"(a) authorization checked on {len(effect_steps)} effect step(s)"
                      + (f"; freshness (B16) checked against max_decision_age_s {max_age}" if isinstance(max_age, (int, float))
                         else "; freshness (B16) UNCHECKED (no declaration of max_decision_age_s)"))
+        # (b) approval (bindings B11, B15; the approval's validity window)
+        citing = [(p, c, cited[p.name]) for p, c in effect_steps if p.name in cited and "approval_ref" in cited[p.name][1]["decision"]]
+        if not citing:
+            parts.append("(b) approval: no decision cites a human_approval")
+        elif not approvals_dir.is_dir():
+            parts.append(f"(b) approval UNCHECKED ({len(citing)} decision(s) cite a human_approval; no approvals directory: "
+                         f"pass --approvals)")
+        else:
+            bundle_keys = {k["key_id"] for k in (bundle or {}).get("keys", []) or []}
+            for p, c, (q, rec) in citing:
+                ref = rec["decision"]["approval_ref"]
+                fp = approvals_dir / f"{ref.split(':', 1)[1]}.json"
+                sid = c["subject"]["step_id"]
+                if not fp.exists():
+                    finding("sod-violation", p.name, f"approval {ref[:19]}… cited by {q.name} is not supplied in {approvals_dir}")
+                    continue
+                try:
+                    appr = json.loads(fp.read_text())
+                except (ValueError, UnicodeDecodeError):
+                    finding("sod-violation", p.name, f"approval {fp.name} is not valid JSON")
+                    continue
+                errs = list(validator.iter_errors(appr)) if isinstance(appr, dict) else [True]
+                if errs or appr.get("kind") != "attestation" or appr.get("type") != "human_approval":
+                    finding("sod-violation", p.name, f"approval {fp.name} is not a human_approval attestation")
+                    continue
+                if cert_digest(appr) != ref:
+                    finding("sod-violation", p.name, f"approval {fp.name} digest {cert_digest(appr)[:19]}… != approval_ref {ref[:19]}…")
+                    continue
+                akid = appr["issuer"]["key_id"]
+                akey, awhy = resolve(appr, "approvers")
+                if akid in bundle_keys or akid == c["issuer"]["key_id"]:
+                    finding("sod-violation", p.name, f"approval {fp.name} is signed with issuing key {akid} (an approver key is "
+                            "never the key that issues the step certificate; binding B11)")
+                elif akey is None:
+                    finding("sod-violation", p.name, f"approval {fp.name}: {awhy}")
+                elif not verify_signature(appr, akey):
+                    finding("sod-violation", p.name, f"approval {fp.name}: signature invalid against approver key {akid}")
+                else:
+                    print(f"  approval           {sid}  approver={appr['issuer']['id']}/{akid}  {fp.name}  "
+                          f"valid {appr['validity']['not_before']}..{appr['validity']['not_after']}")
+                if appr["intended_action"]["commitment"] != c["inputs"]["commitment"]:
+                    finding("approval-payload-mismatch", p.name,
+                            f"approval {fp.name} commits to intended action {appr['intended_action']['commitment'][:19]}… but the "
+                            f"certificate's inputs.commitment is {c['inputs']['commitment'][:19]}… (binding B15: the input "
+                            "changed after approval)")
+                issued = parse_ts(c["issued_at"])
+                v = appr["validity"]
+                if not (parse_ts(v["not_before"]) <= issued <= parse_ts(v["not_after"])):
+                    finding("authorization-expired", p.name,
+                            f"the certificate's issued_at {c['issued_at']} lies outside the approval's validity "
+                            f"{v['not_before']}..{v['not_after']}")
+            parts.append(f"(b) approval checked on {len(citing)} decision(s); method_correctness inequality (B11) UNCHECKED "
+                         "(no such attestations are supplied)")
         # (d) completion and attempts (binding B10 second half, B17)
         for p, c in effect_steps:
             sid, key, attempt = effect_ident(c)
