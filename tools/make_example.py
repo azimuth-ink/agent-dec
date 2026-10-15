@@ -166,7 +166,10 @@ def unique(path: pathlib.Path, *suffixes) -> pathlib.Path:
 class RunWriter:
     """Issues steps (and, for effect steps, their evidence) through the
     authority and writes certificate + disclosure files for one run
-    directory. Every member goes through the policy gate."""
+    directory. Every member goes through the policy gate. File names:
+    step-<stem>.dec.json, authorization-<stem>.dec.json,
+    completion-<stem>[.<status>].dec.json, run.dec.json; disclosure/<stem>-
+    inputs.json and -outputs.json; approvals/<digest>.json (H2)."""
 
     def __init__(self, auth: Authority, out: pathlib.Path):
         self.auth, self.out = auth, out
@@ -174,16 +177,40 @@ class RunWriter:
         self.disclose.mkdir(parents=True, exist_ok=True)
         self.certs = []          # step certificates, in chain order
         self.members = []        # every chain member (step certificates and evidence), with its file name
+        self._intended = {}      # (step_id, attempt) -> (inputs commitment, salt) fixed by an authorization
 
     def _write(self, member: dict, path: pathlib.Path):
         dump(path, member)
         self.members.append((path.name, member))
 
+    def authorize(self, run_id, step_id, in_payload, *, decision="allow", policy_version=None, attempt=1, **kw):
+        """Authorization evidence before an effect step (H1): the intended
+        action's inputs are committed here (the same commitment and salt the
+        step certificate will carry — the step's `inputs.commitment`) and the
+        policy-decision record is chained, signed by the policy authority's
+        key. `decision` allow | deny; `kw`: the other Authority.authorize_step
+        keyword arguments (reason, limits, expiry, approval, flow, trace_id,
+        idempotency_key, ...)."""
+        in_c, in_salt = salted_commitment(in_payload)
+        rec = self.auth.authorize_step(run_id, step_id, decision=decision,
+                                       policy_version=policy_version or POLICY_VERSION, intended_inputs=in_c,
+                                       attempt=attempt, **kw)
+        sid = rec["subject"]["step_id"]
+        self._intended[(sid, attempt)] = (in_c, in_salt)
+        self._write(rec, unique(self.out / f"authorization-{step_stem(sid, attempt)}.dec.json", decision,
+                                str(rec["chain"]["position"])))
+        return rec
+
     def step(self, run_id, step_id, klass, method, in_payload, out_payload, environment, evidence,
              flow=None, trace_id=None, **kw):
         """`kw`: the revision 2026-10-11 keyword arguments of
-        Authority.issue_step (effect, idempotency_key, attempt, ...)."""
-        in_c, in_salt = salted_commitment(in_payload)
+        Authority.issue_step (claims, effect, idempotency_key, attempt, ...).
+        An effect step authorized through authorize() reuses the inputs
+        commitment the decision record committed to."""
+        sid = step_id or (flow or {}).get("step")
+        in_c, in_salt = self._intended.pop((sid, kw.get("attempt", 1)), (None, None))
+        if in_c is None:
+            in_c, in_salt = salted_commitment(in_payload)
         out_c, out_salt = salted_commitment(out_payload)
         cert = self.auth.issue_step(run_id, step_id, klass, method, in_c, out_c, environment, evidence,
                                     flow=flow, trace_id=trace_id, **kw)
@@ -227,6 +254,9 @@ class RunWriter:
         dump(self.out / "run.dec.json", run)
         self.run = run
         return run
+
+
+POLICY_VERSION = sha(b"policy-bundle-2026-10")     # digest of the versioned policy artifact the decisions consulted
 
 
 def cargo_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> str:
@@ -290,107 +320,10 @@ GEN_ENV = {"image_digest": IMAGE, "runtime": "agent-runtime/2.1",
 S5_ATTEST = {"type": "conformance_report",
              "detail": {"contract": "quote-document.v1", "suite_digest": sha(b"quote-document-golden-scenarios-v1"),
                         "probes": {"runs": 5, "agreement": 0.96}, "freshness": "2026-10-01"}}
-
-
-def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
-    """Run 2: the flow-bound quote-issue run, every step bound; run_id ==
-    trace_id. The manifest records outcome allow, termination completed and
-    via primary on every entry (D11)."""
-    w = RunWriter(auth, out)
-    trace_id = secrets.token_hex(16)
-
-    def nd0(step, name, inputs, outputs):
-        # run_id None -> run_id = trace_id (gate 2e); step_id None -> set from flow.step (gate 2b)
-        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
-               flow=fl(step), trace_id=trace_id)
-
-    # s1 — runtime-assigned ND0: request normalization (undeclared in the flow)
-    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"},
-        {"request": {"sku": "QT-1000", "quantity": 3}})
-    # s2 — runtime-assigned ND0: session-policy evaluation (undeclared)
-    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
-    # s3 — runtime-assigned ND0: rate-card pricing (undeclared)
-    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
-    # s4 — DECLARED ND0, methods/limits-check 3.1.0: digest checked against the flow at issuance (B5)
-    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
-    # s5 — DECLARED ND2: document generation, attested (conformance report), never certified. Its claims
-    #      manifest (H5): the rendered document states the limits decision (a value claim on s4's
-    #      `/decision` field, by that field's commitment) and cites the priced quote (a citation claim on
-    #      s3's committed output). The verifier checks the pointers and digests; it never reads the document.
-    w.step(None, None, "ND2", S5_METHOD,
-           {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
-            "template": "quote-document.v1"},
-           {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."},
-           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id, claims=s5_claims(w))
-    # s6 — runtime-assigned ND0: notification-envelope composition (undeclared class); the flow declares it an
-    #      effect step, so its certificate carries the idempotency key commitment and attempt counter (H4) and
-    #      is followed by completion evidence recording what the step reported — never that the customer
-    #      received anything
-    s6_key = idempotency_key(trace_id, "s6")
-    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"),
-           {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
-           {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}},
-           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=s6_key, attempt=1)
-    w.complete(None, None, "completed", {"delivered": True, "channel": "email"},
-               external_ref={"message_id": "msg-" + secrets.token_hex(6)},
-               flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
-    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
-    return trace_id, w.certs, run, w
-
-
-def s5_claims(w: RunWriter, decision_commitment=None) -> list:
-    """The s5 claims manifest of paper §4.4: a value claim on s4's `/decision`
-    (field commitment from the disclosure store, unless one is forced for a
-    negative) and a citation claim on s3's whole output."""
-    s3 = next(c for c in w.certs if c["subject"]["step_id"] == "s3")
-    return [
-        {"kind": "value", "ref": {"step_id": "s4", "path": "/decision"},
-         "commitment": decision_commitment or w.field_commitment("s4", "/decision")},
-        {"kind": "citation", "ref": {"step_id": "s3"}, "commitment": s3["outputs"]["commitment"]},
-    ]
-
-
-def negative_claim(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
-    """Negative (H5): the s5 claims manifest carries a wrong commitment on
-    its value claim (a `/decision` the chain never committed). The authority
-    issues it — gate 2k copies claims verbatim and reference integrity is the
-    verifier's — so this run is minted through the gate like any other; the
-    verifier must report exactly `claim-commitment-mismatch` and nothing
-    else. Its own disclosure directory carries the s4 field salt so the
-    path-level claim is checked, not left unchecked."""
-    w = RunWriter(auth, out)
-    trace_id = secrets.token_hex(16)
-
-    def nd0(step, name, inputs, outputs):
-        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
-               flow=fl(step), trace_id=trace_id)
-    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}})
-    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
-    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
-    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
-    w.field_commitment("s4", "/decision")                         # the field IS disclosed; the claim lies about it
-    wrong = salted_commitment("refer")[0]["commitment"]           # a commitment to a decision s4 never made
-    w.step(None, None, "ND2", S5_METHOD,
-           {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
-            "template": "quote-document.v1"},
-           {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, referred for review; valid 30 days."},
-           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id, claims=s5_claims(w, decision_commitment=wrong))
-    s6_triple(w, trace_id, methods_dir)
-    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
-    return trace_id, w.certs, run, w
-
-
-def s6_triple(w: RunWriter, trace_id: str, methods_dir: pathlib.Path):
-    """s6 as the flow-bound run issues it: the effect step's certificate
-    followed by a completed completion (H4)."""
-    s6_key = idempotency_key(trace_id, "s6")
-    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"),
-           {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
-           {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}},
-           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=s6_key, attempt=1)
-    w.complete(None, None, "completed", {"delivered": True, "channel": "email"},
-               external_ref={"message_id": "msg-" + secrets.token_hex(6)},
-               flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
+S5_INPUTS = {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
+             "template": "quote-document.v1"}
+S6_INPUTS = {"customer_ref": "cust-4471", "document_id": "doc-8c21"}
+S6_OUTPUTS = {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}}
 
 
 def idempotency_key(trace_id: str, step: str) -> str:
@@ -399,71 +332,140 @@ def idempotency_key(trace_id: str, step: str) -> str:
     return salted_commitment(f"{FLOW_ID}:{trace_id}:{step}:notify")[0]["commitment"]
 
 
-def reconciled_variant(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
-    """Variant (H4): s6's attempt 1 completes `unknown` (the send timed out —
-    a timeout is not evidence that a write failed), the external system is
-    queried by the same idempotency key and a `reconciled` completion
-    records its answer (the message was sent), and attempt 2 never runs. The
-    run closes `allow` / `completed`."""
+def s5_claims(w: RunWriter, decision_commitment=None) -> list:
+    """The s5 claims manifest of paper §4.4 (H5): a value claim on s4's
+    `/decision` (field commitment from the disclosure store, unless one is
+    forced for a negative) and a citation claim on s3's whole output."""
+    s3 = next(c for c in w.certs if c["subject"]["step_id"] == "s3")
+    return [
+        {"kind": "value", "ref": {"step_id": "s4", "path": "/decision"},
+         "commitment": decision_commitment or w.field_commitment("s4", "/decision")},
+        {"kind": "citation", "ref": {"step_id": "s3"}, "commitment": s3["outputs"]["commitment"]},
+    ]
+
+
+def common_steps(w: RunWriter, trace_id: str, methods_dir: pathlib.Path, *, claims=True, s5_fails=False,
+                 wrong_claim=None):
+    """s1-s5 of the flow-bound quote-issue run, every step bound (run_id None
+    -> run_id = trace_id, gate 2e; step_id None -> set from flow.step, gate 2b).
+      s1  ND0  request normalization            RUNTIME-ASSIGNED (undeclared in the flow)
+      s2  ND0  session-policy evaluation         RUNTIME-ASSIGNED
+      s3  ND0  rate-card pricing                 RUNTIME-ASSIGNED
+      s4  ND0  methods/limits-check 3.1.0        DECLARED ND0 — digest checked at issuance (B5)
+      s5  ND2  prompts/quote-document 1.0.0      DECLARED ND2 — attestation (conformance report)
+    s5 carries the claims manifest of paper §4.4 (H5) unless `claims` is off;
+    with `s5_fails` its committed output is the error the component reported
+    (the degraded variant, D11)."""
+    def nd0(step, name, inputs, outputs):
+        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
+               flow=fl(step), trace_id=trace_id)
+    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}})
+    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
+    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
+    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
+    kw = {}
+    if wrong_claim is not None:
+        w.field_commitment("s4", "/decision")                     # the field IS disclosed; the claim lies about it
+        kw["claims"] = s5_claims(w, decision_commitment=wrong_claim)
+    elif claims:
+        kw["claims"] = s5_claims(w)
+    outputs = ({"error": "render-timeout", "document_id": None} if s5_fails else
+               {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."})
+    w.step(None, None, "ND2", S5_METHOD, S5_INPUTS, outputs, GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id, **kw)
+
+
+def s6_effect(w: RunWriter, trace_id: str, methods_dir: pathlib.Path, *, attempt=1, decision="allow",
+              completions=("completed",), inputs=None, key=None, expiry=None, **authz):
+    """The s6 effect-step triple (H1 + H4): authorization evidence (the
+    policy-decision record, signed by the policy authority) BEFORE the step,
+    the step certificate (runtime-assigned ND0, notification-envelope
+    composition; the send itself lies outside its committed boundary), and
+    completion evidence AFTER it recording what the step reported — never
+    that the customer received anything. `authz`: further authorize_step
+    arguments (reason, limits, approval, ...)."""
+    key = key or idempotency_key(trace_id, "s6")
+    inputs = inputs or S6_INPUTS
+    w.authorize(None, None, inputs, decision=decision, attempt=attempt, flow=fl("s6"), trace_id=trace_id,
+                idempotency_key=key, expiry=expiry, **authz)
+    if decision != "allow":
+        return key
+    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"), inputs,
+           {"envelope": {"to": inputs["customer_ref"], "document_id": inputs["document_id"], "channel": "email"}},
+           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=key, attempt=attempt)
+    s6_completions(w, trace_id, key, attempt, completions)
+    return key
+
+
+def s6_completions(w: RunWriter, trace_id: str, key: str, attempt: int, completions):
+    for status in completions:
+        payload = {"completed": {"delivered": True, "channel": "email"},
+                   "failed": {"delivered": False, "error": "smtp-rejected"},
+                   "unknown": {"error": "timeout", "elapsed_ms": 30000},
+                   "reconciled": {"delivered": True, "channel": "email", "queried": "by idempotency key"}}[status]
+        ext = {"message_id": "msg-" + secrets.token_hex(6)} if status in ("completed", "reconciled") else None
+        w.complete(None, None, status, payload, external_ref=ext, flow=fl("s6"), trace_id=trace_id,
+                   idempotency_key=key, attempt=attempt)
+
+
+def flow_bound_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
+    """Run 2 — examples/flow-bound/ — the shared running example bound to the
+    declared flow and to a trace id; s5 with the claims manifest (H5), s6 as
+    the effect-step triple (H1, H4); the manifest records outcome allow,
+    termination completed and via primary on every entry (D11)."""
     w = RunWriter(auth, out)
     trace_id = secrets.token_hex(16)
     common_steps(w, trace_id, methods_dir)
-    s6_key = idempotency_key(trace_id, "s6")
-    w.step(None, None, "ND0", method_ref(methods_dir, "notification-envelope-1.0.0"),
-           {"customer_ref": "cust-4471", "document_id": "doc-8c21"},
-           {"envelope": {"to": "cust-4471", "document_id": "doc-8c21", "channel": "email"}},
-           DET_ENV, REPLAY, flow=fl("s6"), trace_id=trace_id, effect=True, idempotency_key=s6_key, attempt=1)
-    w.complete(None, None, "unknown", {"error": "timeout", "elapsed_ms": 30000},
-               flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
-    w.complete(None, None, "reconciled", {"delivered": True, "channel": "email", "queried": "by idempotency key"},
-               external_ref={"message_id": "msg-" + secrets.token_hex(6)},
-               flow=fl("s6"), trace_id=trace_id, idempotency_key=s6_key, attempt=1)
+    s6_effect(w, trace_id, methods_dir, expiry=ten_minutes_from_now())
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
     return trace_id, w.certs, run, w
 
 
-def common_steps(w: RunWriter, trace_id: str, methods_dir: pathlib.Path):
-    """s1-s5 of the flow-bound run as the variants share them (s5 succeeds)."""
-    def nd0(step, name, inputs, outputs):
-        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
-               flow=fl(step), trace_id=trace_id)
-    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}})
-    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
-    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
-    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
-    w.step(None, None, "ND2", S5_METHOD,
-           {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
-            "template": "quote-document.v1"},
-           {"document_id": "doc-8c21", "summary": "Quote QT-1000 x3 at 449.97, approved within limits; valid 30 days."},
-           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id)
+def ten_minutes_from_now() -> str:
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def degraded_run(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
-    """Variant (D11): s5 fails and the run takes its declared, latched on_fail
-    edge to s6 — the customer is notified without the rendered document. The
-    s5 attestation records the failed render (its committed output is the
-    error the component reported); s6 is reached via on_fail and the manifest
-    says so; outcome allow, termination completed. Convergent by declaration
-    (binding B9): the path used only declared edges."""
+    """Variant (D11) — variants/s5-degraded/ — s5 fails and the run takes its
+    declared, latched on_fail edge to s6: the customer is notified without
+    the rendered document. The s5 attestation records the failed render; s6
+    is reached via on_fail and the manifest says so; outcome allow,
+    termination completed. Convergent by declaration (binding B9)."""
     w = RunWriter(auth, out)
     trace_id = secrets.token_hex(16)
-
-    def nd0(step, name, inputs, outputs):
-        w.step(None, None, "ND0", method_ref(methods_dir, name), inputs, outputs, DET_ENV, REPLAY,
-               flow=fl(step), trace_id=trace_id)
-
-    nd0("s1", "request-normalize-1.0.0", {"sku": " qt-1000 ", "quantity": "3"}, {"request": {"sku": "QT-1000", "quantity": 3}})
-    nd0("s2", "session-policy-1.0.0", {"session_valid": True, "role": "customer"}, {"authorized": True})
-    nd0("s3", "rate-card-price-1.0.0", {"quantity": 3, "unit_price": 149.99}, {"price": round(3 * 149.99, 2)})
-    nd0("s4", "limits-check-3.1.0", {"limit": 250000, "exposure": 182500}, {"decision": "approve"})
-    w.step(None, None, "ND2", S5_METHOD,
-           {"request": {"sku": "QT-1000", "quantity": 3}, "price": 449.97, "decision": "approve",
-            "template": "quote-document.v1"},
-           {"error": "render-timeout", "document_id": None},
-           GEN_ENV, S5_ATTEST, flow=fl("s5"), trace_id=trace_id)
-    nd0("s6", "notification-envelope-1.0.0", {"customer_ref": "cust-4471", "document_id": "none"},
-        {"envelope": {"to": "cust-4471", "document_id": "none", "channel": "email"}})
+    common_steps(w, trace_id, methods_dir, claims=False, s5_fails=True)
+    s6_effect(w, trace_id, methods_dir, inputs={"customer_ref": "cust-4471", "document_id": "none"})
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={"s6": "on_fail"})
+    return trace_id, w.certs, run, w
+
+
+def reconciled_variant(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
+    """Variant (H4) — variants/s6-reconciled/ — s6's attempt 1 completes
+    `unknown` (the send timed out — a timeout is not evidence that a write
+    failed), the external system is queried by the same idempotency key and
+    a `reconciled` completion records its answer (the message was sent), and
+    attempt 2 never runs. Outcome allow, termination completed."""
+    w = RunWriter(auth, out)
+    trace_id = secrets.token_hex(16)
+    common_steps(w, trace_id, methods_dir)
+    s6_effect(w, trace_id, methods_dir, completions=("unknown", "reconciled"))
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run, w
+
+
+def negative_claim(auth: Authority, out: pathlib.Path, methods_dir: pathlib.Path) -> tuple:
+    """Negative (H5) — negative/claim-commitment-mismatch/ — the s5 claims
+    manifest carries a wrong commitment on its value claim (a `/decision` the
+    chain never committed). Gate 2k copies claims verbatim and reference
+    integrity is the verifier's, so this run is minted through the gate like
+    any other; the verifier must report exactly `claim-commitment-mismatch`
+    and nothing else. Its own disclosure directory carries the s4 field salt
+    so the path-level claim is checked, not left unchecked."""
+    w = RunWriter(auth, out)
+    trace_id = secrets.token_hex(16)
+    common_steps(w, trace_id, methods_dir, wrong_claim=salted_commitment("refer")[0]["commitment"])
+    s6_effect(w, trace_id, methods_dir)
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
     return trace_id, w.certs, run, w
 
 
@@ -476,110 +478,133 @@ def resign(cert: dict, provider) -> dict:
 
 class Forge:
     """Negative examples only: continue a run's chain by hand, signing
-    around the policy gate on purpose, then hand the forged chain back to a
-    fresh Authority so the remaining members and the run certificate are
-    issued through the gate as usual. `providers` maps a chain-member kind
-    (step | completion | authorization) to the key that signs it."""
+    around the policy gate on purpose, with the rest of the members and the
+    run certificate issued through the gate as usual. `providers` maps a
+    chain-member kind (step | completion | authorization) to the key that
+    signs it. keep() copies a base run's first members byte-identical and
+    hands the chain to `auth` as that run's state (the one place the
+    generator reaches into the authority); add() forges one member; the
+    returned RunWriter issues everything else through the gate."""
 
-    def __init__(self, base: RunWriter, out: pathlib.Path, providers: dict):
-        self.base, self.out, self.providers = base, out, providers
-        self.members = []                                   # (file name, member) of the forged chain
+    def __init__(self, auth: Authority, base: RunWriter, out: pathlib.Path, providers: dict):
+        self.auth, self.base, self.out, self.providers = auth, base, out, providers
         out.mkdir(parents=True, exist_ok=True)
         shutil.copytree(base.disclose, out / "disclosure", dirs_exist_ok=True)
+        self.w = RunWriter(auth, out)
 
-    def keep(self, upto: int):
-        """Copy the base chain's first `upto` members byte-identical."""
-        for name, member in self.base.members[:upto]:
+    def keep(self, upto_name: str) -> RunWriter:
+        """Copy the base chain up to and including the member file `upto_name`."""
+        names = [n for n, _ in self.base.members]
+        for name, member in self.base.members[:names.index(upto_name) + 1]:
             shutil.copyfile(self.base.out / name, self.out / name)
-            self.members.append((name, member))
+            self.w.members.append((name, member))
+            if "kind" not in member:
+                self.w.certs.append(member)
+        self._sync()
+        return self.w
+
+    def _sync(self):
+        members = [m for _, m in self.w.members]
+        self.auth._chains[self.run_id] = (len(members) + 1, cert_digest(members[-1]) if members else "genesis", members)
+
+    @property
+    def run_id(self) -> str:
+        return self.w.members[0][1]["subject"]["run_id"]
 
     def add(self, member: dict, name: str, kind: str = "step") -> dict:
-        """Chain `member` after the kept members (position/prev recomputed),
-        sign it with the kind's key around the gate, write it."""
-        prev = cert_digest(self.members[-1][1]) if self.members else "genesis"
-        member["chain"] = {"position": len(self.members) + 1, "prev": prev}
+        """Chain `member` after the current members (position/prev
+        recomputed), sign it with the kind's key around the gate, write it."""
+        members = [m for _, m in self.w.members]
+        member["chain"] = {"position": len(members) + 1, "prev": cert_digest(members[-1]) if members else "genesis"}
         resign(member, self.providers[kind])
         dump(self.out / name, member)
-        self.members.append((name, member))
+        self.w.members.append((name, member))
+        if kind == "step":
+            self.w.certs.append(member)
+        self._sync()
         return member
 
-    def adopt(self, auth: Authority, run_id: str) -> RunWriter:
-        """Give the forged chain to `auth` as that run's chain state (the one
-        place the generator reaches into the authority) and return a writer
-        that issues the rest through the gate."""
-        members = [m for _, m in self.members]
-        auth._chains[run_id] = (len(members) + 1, cert_digest(members[-1]), members)
-        w = RunWriter(auth, self.out)
-        w.certs = [m for m in members if "kind" not in m]
-        w.members = list(self.members)
-        return w
 
-
-def negative_run(src: pathlib.Path, out: pathlib.Path, certs: list, run: dict, provider):
-    """examples/flow-bound/negative/: the s4 certificate with subject.flow.step
-    = "s3", re-signed; chain re-closed after it; s1-s3 copied byte-identical.
-    Disclosure files are not copied: verify with
-    --disclosure examples/flow-bound/disclosure to exercise replay as well."""
-    out.mkdir(parents=True, exist_ok=True)
-    for sid in ("s1", "s2", "s3"):
-        shutil.copyfile(src / f"step-{sid}.dec.json", out / f"step-{sid}.dec.json")
-    by_id = {c["subject"]["step_id"]: json.loads(json.dumps(c)) for c in certs}
-    bad = by_id["s4"]
-    bad["subject"]["flow"]["step"] = "s3"          # the lie: bound to s3 while step_id stays s4
-    resign(bad, provider)
-    dump(out / "step-s4.flow-step-s3.dec.json", bad)
-    prev = cert_digest(bad)
-    rechained = {"s4": bad}
-    for sid in ("s5", "s6"):
-        c = by_id[sid]
-        c["chain"]["prev"] = prev
-        resign(c, provider)
-        dump(out / f"step-{sid}.dec.json", c)
-        rechained[sid] = c
-        prev = cert_digest(c)
-    neg_run = json.loads(json.dumps(run))
-    for entry in neg_run["manifest"]["steps"]:
-        c = rechained.get(entry["step_id"])
-        if c is not None:
-            entry["cert_digest"] = cert_digest(c)
-            entry["flow_step"] = c["subject"]["flow"]["step"]   # the authority copies it from the certificate
-    neg_run["head"] = prev
-    resign(neg_run, provider)
-    dump(out / "run.dec.json", neg_run)
+def forge_s6(f: Forge, attempt: int, in_c=None) -> dict:
+    """A copy of the base run's s6 certificate as attempt `attempt`, with the
+    disclosure files of the new attempt written beside the base's."""
+    base = json.loads(json.dumps(next(c for c in f.base.certs if c["subject"]["step_id"] == "s6")))
+    stem_in = step_stem("s6", base["subject"]["attempt_id"])
+    inputs = json.loads((f.base.disclose / f"{stem_in}-inputs.json").read_text())["payload"]
+    outputs = json.loads((f.base.disclose / f"{stem_in}-outputs.json").read_text())["payload"]
+    in_c, in_salt = in_c or salted_commitment(inputs)
+    out_c, out_salt = salted_commitment(outputs)
+    stem = step_stem("s6", attempt)
+    dump(f.out / "disclosure" / f"{stem}-inputs.json", {"payload": inputs, "salt": in_salt})
+    dump(f.out / "disclosure" / f"{stem}-outputs.json", {"payload": outputs, "salt": out_salt})
+    base["subject"]["attempt_id"] = attempt
+    base["inputs"], base["outputs"] = in_c, out_c
+    return f.add(base, f"step-{stem}.dec.json", "step")
 
 
 def negative_retry(auth: Authority, base: RunWriter, out: pathlib.Path, providers: dict, methods_dir: pathlib.Path):
-    """Negative (H4): a retry after `unknown` with no reconciliation. The
-    reconciled variant's chain is kept up to attempt 1's `unknown`
-    completion; attempt 2's certificate is then signed around gate 2i (the
-    authority would refuse it: retry-without-reconciliation), its completion
-    and the run certificate are issued through the gate. The verifier must
-    report exactly `retry-without-reconciliation` on the attempt-2
+    """Negative (H4) — negative/retry-without-reconciliation/ — a retry after
+    `unknown` with no reconciliation. The reconciled variant's chain is kept
+    up to attempt 1's `unknown` completion; attempt 2's authorization is
+    issued through the gate, attempt 2's certificate is signed around gate 2i
+    (the authority would refuse it: retry-without-reconciliation), its
+    completion and the run certificate go through the gate. The verifier
+    must report exactly `retry-without-reconciliation` on the attempt-2
     certificate and nothing else."""
-    f = Forge(base, out, providers)
-    names = [n for n, _ in base.members]
-    f.keep(names.index("completion-s6.dec.json") + 1)             # s1-s5, s6 attempt 1, completion unknown
-    (f.out / "disclosure" / "s6.attempt-2-inputs.json").unlink(missing_ok=True)
-    attempt1 = json.loads(json.dumps(f.members[-2][1]))
-    assert attempt1["subject"]["step_id"] == "s6" and attempt1["subject"]["attempt_id"] == 1
-    trace_id = attempt1["subject"]["run_id"]
+    f = Forge(auth, base, out, providers)
+    w = f.keep("completion-s6.dec.json")                          # s1-s5, authorization, s6 attempt 1, completion unknown
+    trace_id = f.run_id
+    key = base.certs[-1]["subject"]["idempotency_key_commitment"]
     inputs = json.loads((base.disclose / "s6-inputs.json").read_text())["payload"]
-    outputs = json.loads((base.disclose / "s6-outputs.json").read_text())["payload"]
-    in_c, in_salt = salted_commitment(inputs)
-    out_c, out_salt = salted_commitment(outputs)
-    attempt2 = attempt1
-    attempt2["subject"]["attempt_id"] = 2
-    attempt2["inputs"], attempt2["outputs"] = in_c, out_c
-    dump(f.out / "disclosure" / "s6.attempt-2-inputs.json", {"payload": inputs, "salt": in_salt})
-    dump(f.out / "disclosure" / "s6.attempt-2-outputs.json", {"payload": outputs, "salt": out_salt})
-    f.add(attempt2, "step-s6.attempt-2.dec.json", "step")        # around gate 2i
-    w = f.adopt(auth, trace_id)
-    key = attempt2["subject"]["idempotency_key_commitment"]
-    w.complete(None, None, "completed", {"delivered": True, "channel": "email"},
-               external_ref={"message_id": "msg-" + secrets.token_hex(6)},
-               flow=fl("s6"), trace_id=trace_id, idempotency_key=key, attempt=2)
+    rec = w.authorize(None, None, inputs, decision="allow", attempt=2, flow=fl("s6"), trace_id=trace_id, idempotency_key=key)
+    forge_s6(f, 2, in_c=w._intended.pop(("s6", 2)))               # the inputs the attempt-2 decision committed to
+    s6_completions(w, trace_id, key, 2, ("completed",))
     run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
-    return trace_id, w.certs, run
+    assert rec["decision"]["decision"] == "allow"
+    return trace_id, w.certs, run, w
+
+
+def negative_deny(auth: Authority, base: RunWriter, out: pathlib.Path, providers: dict, methods_dir: pathlib.Path):
+    """Negative (H1) — negative/effect-without-authorization/ — a `deny`
+    followed by a step certificate. The flow-bound run's chain is kept up to
+    s5; the policy authority's decision for s6 is deny (reason
+    policy-unavailable: fail-closed, recorded), issued through the gate; the
+    s6 certificate is then signed around gate 2f (the authority would refuse
+    it: effect-without-authorization); its completion and the run
+    certificate go through the gate. The verifier must report exactly
+    `effect-without-authorization` on the s6 certificate and nothing else."""
+    f = Forge(auth, base, out, providers)
+    w = f.keep("step-s5.dec.json")
+    trace_id = f.run_id
+    key = base.certs[-1]["subject"]["idempotency_key_commitment"]
+    w.authorize(None, None, S6_INPUTS, decision="deny", reason="policy-unavailable", attempt=1,
+                flow=fl("s6"), trace_id=trace_id, idempotency_key=key)
+    forge_s6(f, 1, in_c=w._intended.pop(("s6", 1)))
+    s6_completions(w, trace_id, key, 1, ("completed",))
+    run = w.close(trace_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
+    return trace_id, w.certs, run, w
+
+
+def negative_run(auth: Authority, base: RunWriter, out: pathlib.Path, providers: dict):
+    """examples/flow-bound/negative/ (the v0.2 negative): the s4 certificate
+    with subject.flow.step = "s3" (subject.step_id stays "s4"), re-signed
+    around gate 2b, written as step-s4.flow-step-s3.dec.json; s1-s3 are
+    byte-identical copies; every later chain member (s5, the s6 authorization,
+    s6, its completion) is re-chained and re-signed with its kind's key, and
+    the run certificate is issued through the gate (the authority copies
+    flow_step from the certificate). Disclosure files are copied so the run
+    verifies with or without --disclosure examples/flow-bound/disclosure. The
+    verifier must fail it with `flow-binding-mismatch` (reason step-id) and
+    nothing else."""
+    f = Forge(auth, base, out, providers)
+    w = f.keep("step-s3.dec.json")
+    names = [n for n, _ in base.members]
+    bad = json.loads(json.dumps(base.members[names.index("step-s4.dec.json")][1]))
+    bad["subject"]["flow"]["step"] = "s3"          # the lie: bound to s3 while step_id stays s4
+    f.add(bad, "step-s4.flow-step-s3.dec.json", "step")
+    for name, member in base.members[names.index("step-s4.dec.json") + 1:]:
+        f.add(json.loads(json.dumps(member)), name, member.get("kind", "step"))
+    w.close(f.run_id, "quote-agent/1.0.0", outcome="allow", termination="completed", via={})
 
 
 def main(argv=None):
@@ -597,16 +622,17 @@ def main(argv=None):
     try:
         store = AuthorityStore(tmp / ".dec-authority")
         kid = store.init("operator.example")
-        provider = store.provider()
+        pkid = store.init_policy_authority("policy.operator.example")      # H1: the policy authority's key
+        provider, policy_provider = store.provider(), store.policy_provider()
         (out / "issuer-pubkey.pem").write_text(provider.public_pem())
 
         auth = Authority(store, registry, flow_registry=flows_dir)
         fb = out / "flow-bound"
         run_id = cargo_run(auth, out, methods_dir)
         hosted_id = hosted_run(auth, out / "hosted", methods_dir)
-        trace_id, certs, run, _ = flow_bound_run(auth, fb, methods_dir)
-        negative_run(fb, fb / "negative", certs, run, provider)
-        providers = {"step": provider, "completion": provider}
+        trace_id, certs, run, fb_writer = flow_bound_run(auth, fb, methods_dir)
+        negative_run(auth, fb_writer, fb / "negative", {"step": provider, "completion": provider, "authorization": policy_provider})
+        providers = {"step": provider, "completion": provider, "authorization": policy_provider}
         # each unit's variant and negative from its own generator function: any one can be dropped alone
         variants = [("D11 s5-degraded", fb / "variants" / "s5-degraded", degraded_run(auth, fb / "variants" / "s5-degraded", methods_dir))]
         rec = reconciled_variant(auth, fb / "variants" / "s6-reconciled", methods_dir)
@@ -614,13 +640,19 @@ def main(argv=None):
         negatives = [("H4 retry-without-reconciliation", fb / "negative" / "retry-without-reconciliation",
                       negative_retry(auth, rec[3], fb / "negative" / "retry-without-reconciliation", providers, methods_dir)),
                      ("H5 claim-commitment-mismatch", fb / "negative" / "claim-commitment-mismatch",
-                      negative_claim(auth, fb / "negative" / "claim-commitment-mismatch", methods_dir))]
+                      negative_claim(auth, fb / "negative" / "claim-commitment-mismatch", methods_dir)),
+                     ("H1 effect-without-authorization", fb / "negative" / "effect-without-authorization",
+                      negative_deny(auth, fb_writer, fb / "negative" / "effect-without-authorization", providers, methods_dir))]
+        # the trust bundle verifiers need: keys[] (step certificates, completions, run certificates) and
+        # policy_authorities[] (authorization evidence); written last, after every key exists
+        dump(out / "trust-bundle.json", store.trust_bundle())
         downgrades = [e for e in store.log_entries() if e["event"] == "class_downgrade"]
         refusals = [e for e in store.log_entries() if e["event"] == "refused"]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)   # the ephemeral key dies here
 
-    print(f"key {kid} (ephemeral, discarded); public key -> {out / 'issuer-pubkey.pem'}")
+    print(f"keys {kid} (authority) and {pkid} (policy authority), ephemeral, discarded; "
+          f"public keys -> {out / 'issuer-pubkey.pem'}, {out / 'trust-bundle.json'}")
     print(f"run 1: {out}: cargo-load-margin run {run_id}: 3 step certificates + run certificate (no flow binding)")
     print(f"run 2: {fb}: {FLOW_ID}@{FLOW_VERSION} run {trace_id} (run_id == trace_id): "
           f"6 step certificates + run certificate, all bound")

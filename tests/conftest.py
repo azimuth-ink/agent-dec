@@ -35,6 +35,7 @@ ATTEST = {"type": "conformance_report",
           "detail": {"contract": "quote-document.v1", "suite_digest": da.sha(b"suite"),
                      "probes": {"runs": 5, "agreement": 0.96}, "freshness": "2026-10-01"}}
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+POLICY_VERSION = da.sha(b"policy-bundle-2026-10")
 
 
 def method(name):
@@ -70,18 +71,45 @@ class Minter:
         self.tmp = tmp
         self.store = da.AuthorityStore(tmp / ".dec-authority")
         self.key_id = self.store.init("operator.example")
+        self.policy_key_id = self.store.init_policy_authority("policy.operator.example")   # H1
         self.provider = self.store.provider()
+        self.policy_provider = self.store.policy_provider()
         (tmp / "issuer-pubkey.pem").write_text(self.provider.public_pem())
         self.pubkey = tmp / "issuer-pubkey.pem"
         self.auth = da.Authority(self.store, method_registry(), flow_registry=flows)
+        self.bundle = tmp / "trust-bundle.json"
+        self.publish()
+
+    def publish(self):
+        """(Re)write the trust bundle beside the run directories (keys[],
+        policy_authorities[], approvers[] as the store holds them)."""
+        self.bundle.write_text(json.dumps(self.store.trust_bundle(), indent=2))
+        return self.bundle
+
+    def authorize(self, d, run_id, step_id, inputs, *, decision="allow", attempt=1, **kw):
+        """Authorization evidence through the authority (H1); returns the
+        record and the (commitment, salt) the step must reuse as its inputs.
+        File named authorization-<sid>[.attempt-n][.<decision>].dec.json."""
+        ic, isalt = da.salted_commitment(inputs)
+        rec = self.auth.authorize_step(run_id, step_id, decision=decision, policy_version=POLICY_VERSION,
+                                       intended_inputs=ic, attempt=attempt, **kw)
+        sid = rec["subject"]["step_id"]
+        stem = sid if attempt in (None, 1) else f"{sid}.attempt-{attempt}"
+        path = d / f"authorization-{stem}.dec.json"
+        if path.exists():
+            path = d / f"authorization-{stem}.{decision}.{rec['chain']['position']}.dec.json"
+        dump(path, rec)
+        return rec, (ic, isalt)
 
     def run_dir(self, name):
         d = self.tmp / name
         (d / "disclosure").mkdir(parents=True, exist_ok=True)
         return d
 
-    def step(self, d, run_id, step_id, klass, m, inputs, outputs, env=DET_ENV, ev=REPLAY, **kw):
-        ic, isalt = da.salted_commitment(inputs)
+    def step(self, d, run_id, step_id, klass, m, inputs, outputs, env=DET_ENV, ev=REPLAY, intended=None, **kw):
+        """`intended`: the (commitment, salt) an authorization committed to,
+        reused as the step's inputs commitment."""
+        ic, isalt = intended or da.salted_commitment(inputs)
         oc, osalt = da.salted_commitment(outputs)
         c = self.auth.issue_step(run_id, step_id, klass, m, ic, oc, env, ev, **kw)
         sid, attempt = c["subject"]["step_id"], c["subject"].get("attempt_id")
@@ -125,6 +153,11 @@ class Minter:
         termination, via, ...). Returns (dir, [certs], run)."""
         d = self.run_dir(name)
         certs = []
+        declared = {}
+        hit = (self.auth.flows or {}).get((flow_id, version)) if self.auth.flows else None
+        if hit and len(hit) == 1:
+            declared = {st.get("id"): st for st in (hit[0][1].get("spec") or {}).get("steps") or []}
+        attempts = {}
         for sid in steps:
             kw = {"trace_id": trace}
             if sid not in unbound:
@@ -133,9 +166,19 @@ class Minter:
                 certs.append(self.step(d, trace, "s5", "ND2",
                                        {"ref": "prompts/quote-document", "version": "1.0.0", "digest": da.sha(b"qd")},
                                        {"template": "quote-document.v1"}, {"document_id": "doc-1"}, GEN_ENV, ATTEST, **kw))
-            else:
-                name, inputs, outputs = ND0_STEPS.get(sid, ND0_STEPS["s3"])   # an undeclared step: any registered method
-                certs.append(self.step(d, trace, sid, "ND0", method(name), inputs, outputs, **kw))
+                continue
+            name, inputs, outputs = ND0_STEPS.get(sid, ND0_STEPS["s3"])   # an undeclared step: any registered method
+            if sid not in unbound and declared.get(sid, {}).get("effect") is True:
+                # a declared effect step: authorization -> certificate -> completion (gates 2f, 2i); a repeated
+                # occurrence is a new action under its own key (attempts are test_h4's business)
+                attempts[sid] = attempts.get(sid, 0) + 1
+                key = da.sha(f"key:{trace}:{sid}:{attempts[sid]}".encode())
+                _, intended = self.authorize(d, trace, None, inputs, idempotency_key=key, **kw)
+                certs.append(self.step(d, trace, sid, "ND0", method(name), inputs, outputs, intended=intended,
+                                       effect=True, idempotency_key=key, attempt=1, **kw))
+                self.complete(d, trace, None, "completed", {"delivered": True}, idempotency_key=key, attempt=1, **kw)
+                continue
+            certs.append(self.step(d, trace, sid, "ND0", method(name), inputs, outputs, **kw))
         run = self.close(d, trace, **(closure or {}))
         return d, certs, run
 

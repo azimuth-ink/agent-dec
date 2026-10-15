@@ -41,6 +41,15 @@ Implements the verification procedure from the companion paper (§5):
         — for every effect step (declared effect: true when the flow is
         supplied, or carrying subject.idempotency_key_commitment, or named
         by evidence in the chain), reported in independent parts:
+        (a) authorization: the nearest preceding kind: authorization member
+            for the same key and attempt has decision allow, intended_inputs
+            equal to the certificate's inputs.commitment, and a signature
+            that verified against a policy_authorities[] key (B10), else
+            finding `effect-without-authorization` (a deny followed by a
+            certificate is this finding); decision.expiry, when present, is
+            not before issued_at, else `authorization-expired`; with the
+            declaration's max_decision_age_s, as_of is within that age of
+            issued_at (B16), else `authorization-stale`, UNCHECKED without it.
         (d) completion and attempts: a kind: completion member follows the
             certificate with the same key and attempt, or the manifest entry
             records completion: {status: none, reason} (B10) — neither is the
@@ -54,7 +63,8 @@ Implements the verification procedure from the companion paper (§5):
         failure, which a finding never hides).
       Chain members are every *.dec.json in the run directory except
       run.dec.json: step certificates (no `kind`) and the evidence artifacts
-      (kind: completion), sorted by chain.position; the chain walk crosses
+      (kind: authorization, signed by a policy_authorities[] key of the
+      trust bundle; kind: completion), sorted by chain.position; the chain walk crosses
       kinds and `head` is the digest of the last member of any kind;
       manifest.steps[] lists step certificates only.
   2.  Signatures  — Ed25519 against the issuer key, resolved either from a
@@ -120,6 +130,7 @@ import hashlib
 import json
 import pathlib
 import sys
+from datetime import datetime, timedelta
 
 import rfc8785
 from jsonschema import Draft202012Validator
@@ -158,6 +169,21 @@ CHAIN_KINDS = ("step", "authorization", "completion")
 ISSUER_CLASS = {"step": "keys", "completion": "keys", "authorization": "policy_authorities", "run": "keys"}
 COMPLETION_OK_FOR_RETRY = ("failed", "reconciled")                  # binding B17
 EXIT_FINDINGS = 3                                                   # evidence verified, but steps 1c/1d found something
+
+
+def parse_ts(ts: str) -> datetime:
+    """RFC 3339 -> aware datetime (Python 3.10-safe: Z and >6 fractional digits)."""
+    t = ts.strip()
+    if t.endswith("Z") or t.endswith("z"):
+        t = t[:-1] + "+00:00"
+    if "." in t:
+        head, rest = t.split(".", 1)
+        n = 0
+        while n < len(rest) and rest[n].isdigit():
+            n += 1
+        frac, tz = rest[:n], rest[n:]
+        t = f"{head}.{frac[:6].ljust(6, '0')}{tz}"
+    return datetime.fromisoformat(t)
 
 
 def member_kind(doc) -> str | None:
@@ -1086,6 +1112,12 @@ def main(argv=None):
         if k == "completion":
             print(f"  completion         {s_['step_id']}  status={c['status']}  attempt={s_.get('attempt_id', '-')}"
                   f"  {p.name}" + ("  external_ref committed" if "external_ref_commitment" in c else ""))
+        elif k == "authorization":
+            dec = c["decision"]
+            print(f"  authorization      {s_['step_id']}  decision={dec['decision']}  attempt={s_.get('attempt_id', '-')}"
+                  f"  {p.name}  policy_version={dec['policy_version'][:19]}…  as_of={dec['as_of']}"
+                  + (f"  expiry={dec['expiry']}" if "expiry" in dec else "")
+                  + ("  cites approval" if "approval_ref" in dec else ""))
 
     print(f"flow binding (step 1b): {binding_summary}")
 
@@ -1153,8 +1185,52 @@ def main(argv=None):
                 or c["subject"]["step_id"] in named_by_evidence:
             effect_steps.append((p, c))
     effect_summary = "no effect step in this run (step 1d not applicable)"
+    authorizations = [(p, c) for p, c, k in members if k == "authorization"]
+    max_age = (flow_doc.get("spec") or {}).get("max_decision_age_s") if flow_doc is not None else None
     if effect_steps:
         parts = []
+        # (a) authorization (binding B10 first half, B16)
+        stale_checked = 0
+        for p, c in effect_steps:
+            sid, key, attempt = effect_ident(c)
+            pos = c["chain"]["position"]
+            mine = [(q, d) for q, d in authorizations if d["chain"]["position"] < pos
+                    and (effect_ident(d) == (sid, key, attempt) if key else d["subject"]["step_id"] == sid)]
+            if not mine:
+                finding("effect-without-authorization", p.name,
+                        f"effect step {sid}" + (f" attempt {attempt}" if attempt else "") +
+                        " is not preceded by authorization evidence for the same key and attempt (binding B10)")
+                continue
+            q, rec = mine[-1]                                  # the nearest preceding decision for this action
+            dec = rec["decision"]
+            if dec["decision"] != "allow":
+                finding("effect-without-authorization", p.name,
+                        f"the nearest preceding decision for {sid} ({q.name}) is deny"
+                        + (f", reason {dec['reason']!r}" if dec.get("reason") else "") + "; a certificate followed it")
+                continue
+            if rec["intended_inputs"]["commitment"] != c["inputs"]["commitment"]:
+                finding("effect-without-authorization", p.name,
+                        f"the allow for {sid} ({q.name}) commits to intended inputs "
+                        f"{rec['intended_inputs']['commitment'][:19]}… but the certificate's inputs.commitment is "
+                        f"{c['inputs']['commitment'][:19]}… (the action changed after the decision)")
+                continue
+            if not signed_ok.get(q.name):
+                finding("effect-without-authorization", p.name,
+                        f"the allow for {sid} ({q.name}) did not verify against a policy_authorities[] key")
+                continue
+            issued = parse_ts(c["issued_at"])
+            if "expiry" in dec and parse_ts(dec["expiry"]) < issued:
+                finding("authorization-expired", p.name,
+                        f"the decision's expiry {dec['expiry']} is before the certificate's issued_at {c['issued_at']}")
+            if isinstance(max_age, (int, float)):
+                stale_checked += 1
+                if parse_ts(dec["as_of"]) < issued - timedelta(seconds=max_age):
+                    finding("authorization-stale", p.name,
+                            f"the decision's as_of {dec['as_of']} is older than issued_at {c['issued_at']} minus the "
+                            f"declared max_decision_age_s {max_age} (binding B16)")
+        parts.append(f"(a) authorization checked on {len(effect_steps)} effect step(s)"
+                     + (f"; freshness (B16) checked against max_decision_age_s {max_age}" if isinstance(max_age, (int, float))
+                        else "; freshness (B16) UNCHECKED (no declaration of max_decision_age_s)"))
         # (d) completion and attempts (binding B10 second half, B17)
         for p, c in effect_steps:
             sid, key, attempt = effect_ident(c)

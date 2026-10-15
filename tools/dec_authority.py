@@ -23,6 +23,17 @@ Policy gate (spec/02 "Policy gate at issuance"):
       no nd_class is unconstrained by the declaration.
   2e. trace binding — trace_id is copied into subject.trace_id; run_id
       defaults to it unless the caller declared an explicit run id.
+  2f. effect steps need authorization (revision 2026-10-11) — a step
+      certificate for an effect step (declared effect: true, or effect=True
+      from the adapter, or carrying an idempotency key) is refused unless the
+      chain holds, for the same key and attempt, authorization evidence with
+      decision allow whose intended_inputs equals the requested
+      inputs.commitment (`effect-without-authorization`); a deny is chained
+      as evidence and never authorizes. authorize_step() assembles the
+      policy-decision record with chain fields computed here and signs it
+      with the policy authority's key (a second key held by the same
+      process: AuthorityStore.init_policy_authority(); published in the trust
+      bundle as policy_authorities[]).
   2k. claims (revision 2026-10-11) — claims[] is copied verbatim after schema
       validation; reference integrity is the verifier's step 1c.
   2j. hosted methods (revision 2026-10-11) — method.kind hosted: ND0 is
@@ -59,6 +70,7 @@ CLI:
   dec_authority.py rotate         --dir .dec-authority
   dec_authority.py revoke         --dir .dec-authority --key-id k-2026-07
   dec_authority.py register-flows --dir .dec-authority --id flows.operator.example --ref flows/ [--public-key-pem FILE]
+  dec_authority.py init-policy-authority --dir .dec-authority --issuer-id policy.operator.example
   dec_authority.py trust-bundle   --dir .dec-authority [--out trust-bundle.json]
   dec_authority.py status         --dir .dec-authority
 """
@@ -138,7 +150,8 @@ class PolicyError(Exception):
     machine-readable refusal reason (nd0-unregistered | model-missing |
     flow-not-found | method-digest | class-upgrade | schema | run-binding |
     outcome-undeclared | retry-without-reconciliation | attempts-exceeded |
-    completion-unmatched | completion-missing | hosted-method)."""
+    completion-unmatched | completion-missing | hosted-method |
+    effect-without-authorization)."""
 
     def __init__(self, reason: str, detail: str):
         super().__init__(f"{reason}: {detail}")
@@ -284,6 +297,40 @@ class AuthorityStore:
             raise SystemExit("no active key (rotate to create one)")
         return FileKeyProvider(self.dir / f"{kid}.key", kid)
 
+    # -- policy authority (revision 2026-10-11): a second key held by the same process in the reference --
+    def init_policy_authority(self, issuer_id: str) -> str:
+        """Create the policy authority's signing key (`p-YYYY-MM[-n].key`,
+        published in the trust bundle's policy_authorities[]). In a separated
+        deployment the authority forwards unsigned records to the policy
+        authority instead; the trust-bundle entry is the same."""
+        state = self._load()
+        pa = state.setdefault("policy_authority", {"id": issuer_id, "active_key_id": None, "keys": {}})
+        pa["id"] = issuer_id
+        base = datetime.now(timezone.utc).strftime("p-%Y-%m")
+        kid, n = base, 2
+        while kid in pa["keys"] or kid in state["keys"]:
+            kid, n = f"{base}-{n}", n + 1
+        self._write_key(kid)
+        pa["keys"][kid] = {"status": "active", "not_before": now_iso()}
+        pa["active_key_id"] = kid
+        self._save(state)
+        return kid
+
+    def policy_provider(self) -> FileKeyProvider:
+        state = self._load()
+        pa = state.get("policy_authority") or {}
+        kid = pa.get("active_key_id")
+        if not kid:
+            raise SystemExit("no policy authority key (init_policy_authority first)")
+        return FileKeyProvider(self.dir / f"{kid}.key", kid)
+
+    @property
+    def policy_issuer_id(self) -> str:
+        pa = self._load().get("policy_authority") or {}
+        if not pa.get("id"):
+            raise SystemExit("no policy authority configured")
+        return pa["id"]
+
     @property
     def issuer_id(self) -> str:
         return self._load()["issuer_id"]
@@ -304,6 +351,16 @@ class AuthorityStore:
         bundle = {"format": TRUST_FORMAT, "issuer": {"id": state["issuer_id"]}, "keys": keys}
         if state.get("flow_registries"):
             bundle["flow_registries"] = copy.deepcopy(state["flow_registries"])
+        pa = state.get("policy_authority")
+        if pa and pa.get("keys"):
+            bundle["policy_authorities"] = []
+            for kid, meta in sorted(pa["keys"].items()):
+                prov = FileKeyProvider(self.dir / f"{kid}.key", kid)
+                entry = {"id": pa["id"], "key_id": kid, "alg": "Ed25519", "public_key_pem": prov.public_pem(),
+                         "not_before": meta["not_before"], "status": meta["status"]}
+                if meta.get("not_after"):
+                    entry["not_after"] = meta["not_after"]
+                bundle["policy_authorities"].append(entry)
         return bundle
 
     # -- issuance log --
@@ -319,18 +376,21 @@ class AuthorityStore:
         return [json.loads(line) for line in self.log_path.read_text().splitlines() if line.strip()]
 
     # -- internals --
-    def _new_key(self, prefix_state: dict | None = None) -> str:
-        state = prefix_state if prefix_state is not None else self._load()
-        base = datetime.now(timezone.utc).strftime("k-%Y-%m")
-        kid, n = base, 2
-        while kid in state["keys"]:
-            kid, n = f"{base}-{n}", n + 1
+    def _write_key(self, kid: str):
         key = Ed25519PrivateKey.generate()
         key_path = self.dir / f"{kid}.key"
         key_path.write_bytes(key.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
         ))
         os.chmod(key_path, 0o600)
+
+    def _new_key(self, prefix_state: dict | None = None) -> str:
+        state = prefix_state if prefix_state is not None else self._load()
+        base = datetime.now(timezone.utc).strftime("k-%Y-%m")
+        kid, n = base, 2
+        while kid in state["keys"]:
+            kid, n = f"{base}-{n}", n + 1
+        self._write_key(kid)
         state["keys"][kid] = {"status": "active", "not_before": now_iso()}
         state["active_key_id"] = kid
         self._save(state)
@@ -346,19 +406,28 @@ class AuthorityStore:
 # ---------- the authority: policy gate + signing ----------
 class Authority:
     def __init__(self, store: AuthorityStore, method_registry: dict | None = None,
-                 flow_registry=None):
+                 flow_registry=None, policy_provider=None, policy_issuer_id=None):
         """`method_registry`: {"sha256:<digest>": {"profile": ..., "ref": ...}}.
         `flow_registry`: a directory of *.flow.yaml, or an index already built
         by load_flow_registry(), or None (then every bound request is refused
-        flow-not-found, so the runtime can re-issue it unbound)."""
+        flow-not-found, so the runtime can re-issue it unbound).
+        `policy_provider` / `policy_issuer_id` (revision 2026-10-11): the key
+        that signs authorization evidence — by default the store's policy
+        authority key (a second key held by the same process); a separated
+        policy authority supplies a KeyProvider that forwards for signature."""
         self.store = store
         self.registry = method_registry or {}
         if flow_registry is None or isinstance(flow_registry, dict):
             self.flows = flow_registry
         else:
             self.flows = load_flow_registry(flow_registry)
-        # run_id -> (next position, prev digest, [signed certs])
+        self._policy_provider, self._policy_issuer_id = policy_provider, policy_issuer_id
+        # run_id -> (next position, prev digest, [signed chain members of every kind])
         self._chains: dict = {}
+
+    def _policy(self):
+        prov = self._policy_provider or self.store.policy_provider()
+        return prov, self._policy_issuer_id or self.store.policy_issuer_id
 
     # -- policy gate: level rules + schema (spec/02 item 2) --
     def _gate(self, cert: dict):
@@ -436,14 +505,35 @@ class Authority:
                              "declared": declared_class, "issued": klass}
         return step, declaration, downgrade
 
-    def _sign(self, cert: dict) -> dict:
-        prov = self.store.provider()
-        cert["issuer"] = {"id": self.store.issuer_id, "key_id": prov.key_id}
+    def _sign(self, cert: dict, provider=None, issuer_id=None) -> dict:
+        prov = provider or self.store.provider()
+        cert["issuer"] = {"id": issuer_id or self.store.issuer_id, "key_id": prov.key_id}
         cert["issued_at"] = now_iso()
         self._gate(cert)
         sig = prov.sign(jcs({k: v for k, v in cert.items() if k != "signature"}))
         cert["signature"] = {"alg": "Ed25519", "value": base64.b64encode(sig).decode()}
         return cert
+
+    # -- policy gate: effect steps need authorization (spec/02 item 2f) --
+    def _gate_authorization(self, run_id, subject: dict, inputs_commitment: dict):
+        sid, key, attempt = self._ident({"subject": subject})
+        records = [m for m in self._members(run_id) if m.get("kind") == "authorization"
+                   and (self._ident(m) == (sid, key, attempt) if key else m["subject"]["step_id"] == sid)]
+        if not records:
+            raise PolicyError("effect-without-authorization",
+                              f"effect step {sid}" + (f" attempt {attempt}" if attempt else "") +
+                              " has no authorization evidence in the chain (authorize_step first)")
+        rec = records[-1]                                   # the nearest preceding decision for this action
+        if rec["decision"]["decision"] != "allow":
+            raise PolicyError("effect-without-authorization",
+                              f"the latest decision for {sid} is deny"
+                              + (f" ({rec['decision'].get('reason')})" if rec["decision"].get("reason") else "")
+                              + "; a deny is evidence and never authorizes")
+        if rec["intended_inputs"]["commitment"] != inputs_commitment["commitment"]:
+            raise PolicyError("effect-without-authorization",
+                              f"the allow for {sid} commits to intended inputs "
+                              f"{rec['intended_inputs']['commitment'][:19]}… but the step's inputs.commitment is "
+                              f"{inputs_commitment['commitment'][:19]}… (the action changed after the decision)")
 
     # -- issuance API (spec/01 Adapters: the v0.1 call shape remains valid) --
     # -- chain state helpers (members of every kind, in chain order) --
@@ -469,7 +559,7 @@ class Authority:
         if idempotency_key is not None:
             subject["idempotency_key_commitment"] = idempotency_key
             subject["attempt_id"] = 1 if attempt is None else int(attempt)
-        elif attempt is not None:
+        elif attempt not in (None, 1):
             raise PolicyError("schema", "attempt requires idempotency_key (present iff the key is)")
         attempts = declared_step.get("attempts") if declared_step and isinstance(declared_step.get("attempts"), dict) else None
         return is_effect, (attempts.get("max") if attempts else None)
@@ -525,6 +615,7 @@ class Authority:
                 subject["trace_id"] = trace_id                                                     # 2e
             is_effect, attempts_max = self._effect_subject(subject, effect, idempotency_key, attempt, declared)
             if is_effect:
+                self._gate_authorization(run_id, subject, inputs_commitment)                       # 2f
                 self._gate_attempts(run_id, subject, attempts_max)                                  # 2i
             position, prev, _ = self._chains.get(run_id, (1, "genesis", []))
             cert = {
@@ -555,6 +646,60 @@ class Authority:
             downgrade["reason"] = reason or "issued class is less deterministic than declared"
             self.store.log("class_downgrade", **downgrade)
         return cert
+
+    def authorize_step(self, run_id, step_id, *, decision, policy_version, intended_inputs, decision_id=None,
+                       as_of=None, reason=None, limits=None, expiry=None, approval=None,
+                       flow=None, trace_id=None, idempotency_key=None, attempt=None) -> dict:
+        """Chain authorization evidence (kind: authorization) — the
+        policy-decision record — before an effect step. The record is
+        assembled here (chain fields computed by this authority, as for every
+        member) and signed by the policy authority's key. `intended_inputs`
+        is the commitment the step certificate's inputs.commitment must
+        equal; `decision` is allow | deny (a deny is chained as evidence and
+        never authorizes); `policy_version` is the digest of the policy
+        artifact consulted; `as_of` defaults to now. The authority records
+        that a decision was obtained and what it was; it neither makes the
+        decision nor records how it was made."""
+        if trace_id is not None and run_id is None:
+            run_id = trace_id
+        if run_id is None:
+            raise PolicyError("schema", "run_id is required (or pass trace_id)")
+        subject = {"run_id": run_id, "step_id": step_id}
+        try:
+            if flow is not None:
+                if step_id is not None and step_id != flow["step"]:
+                    raise PolicyError("flow-not-found", f"caller step_id '{step_id}' != subject.flow.step '{flow['step']}'")
+                subject["step_id"] = flow["step"]
+                subject["flow"] = {"id": flow["id"], "version": str(flow["version"]), "step": flow["step"]}
+            if subject["step_id"] is None:
+                raise PolicyError("schema", "step_id is required (or pass flow)")
+            if trace_id is not None:
+                subject["trace_id"] = trace_id
+            self._effect_subject(subject, True, idempotency_key, attempt, None)
+            record = {"decision_id": decision_id or ("d-" + secrets.token_hex(6)), "decision": decision,
+                      "policy_version": policy_version, "as_of": as_of or now_iso()}
+            if reason is not None:
+                record["reason"] = reason
+            if limits is not None:
+                record["limits"] = limits
+            if expiry is not None:
+                record["expiry"] = expiry
+            if approval is not None:
+                record["approval_ref"] = cert_digest(approval)
+            position, prev, _ = self._chains.get(run_id, (1, "genesis", []))
+            member = {"dec_version": DEC_VERSION, "kind": "authorization", "subject": subject,
+                      "decision": record, "intended_inputs": intended_inputs,
+                      "chain": {"position": position, "prev": prev}}
+            prov, pid = self._policy()
+            self._sign(member, prov, pid)
+        except PolicyError as e:
+            self.store.log("refused", run_id=run_id, step_id=subject["step_id"], reason=e.reason, detail=e.detail)
+            raise
+        digest = self._append(run_id, member)
+        self.store.log("authorized", run_id=run_id, step_id=subject["step_id"], decision=decision,
+                       decision_id=record["decision_id"], position=position, cert_digest=digest,
+                       **({"attempt_id": subject["attempt_id"]} if "attempt_id" in subject else {}))
+        return member
 
     def complete_step(self, run_id, step_id, *, status, outputs_commitment, external_ref=None,
                       flow=None, trace_id=None, idempotency_key=None, attempt=None) -> dict:
@@ -699,10 +844,10 @@ class Authority:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("init", "rotate", "revoke", "register-flows", "trust-bundle", "status"):
+    for name in ("init", "rotate", "revoke", "register-flows", "init-policy-authority", "trust-bundle", "status"):
         s = sub.add_parser(name)
         s.add_argument("--dir", default=".dec-authority")
-        if name == "init":
+        if name in ("init", "init-policy-authority"):
             s.add_argument("--issuer-id", required=True)
         if name == "revoke":
             s.add_argument("--key-id", required=True)
@@ -726,6 +871,9 @@ def main(argv=None):
         pem = pathlib.Path(args.public_key_pem).read_text() if args.public_key_pem else None
         store.register_flow_registry(args.id, args.ref, pem)
         print(f"registered flow registry '{args.id}' -> {args.ref}")
+    elif args.cmd == "init-policy-authority":
+        kid = store.init_policy_authority(args.issuer_id)
+        print(f"policy authority '{args.issuer_id}': key {kid} (published as policy_authorities[])")
     elif args.cmd == "trust-bundle":
         bundle = json.dumps(store.trust_bundle(), indent=2)
         (pathlib.Path(args.out).write_text(bundle) if args.out else print(bundle))
@@ -739,6 +887,9 @@ def main(argv=None):
                   (f", until {m['not_after']})" if m.get("not_after") else ")"))
         for r in s.get("flow_registries", []):
             print(f"  flow registry {r['id']} -> {r['ref']}" + (" (key present)" if r.get("public_key_pem") else ""))
+        pa = s.get("policy_authority")
+        if pa:
+            print(f"  policy authority {pa['id']}; active {pa['active_key_id']}")
     return 0
 
 

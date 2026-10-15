@@ -27,6 +27,11 @@ Exercises spec/02-issuing-authority.md end-to-end in a temp directory:
      - (D13) ND0 with method.kind hosted is REFUSED; ND1 hosted is accepted only
        for a configuration record entered with profile hosted and evidence
        configuration_record / replay none
+     - (H1) an effect step with no preceding `allow` is REFUSED
+       (effect-without-authorization), so is one after a deny or one whose
+       inputs differ from the allow's intended inputs; the policy-decision
+       record is signed by the policy authority's key (a second key in the
+       same process) and the bundle publishes it as policy_authorities[]
      - (H4) completion evidence is chained after an effect step; attempt 2
        after an `unknown` completion is REFUSED (retry-without-reconciliation)
        until a `reconciled` completion exists; closing over a missing
@@ -168,9 +173,17 @@ def issue_quote_run(auth: Authority, trace_id: str, out_dir: pathlib.Path, s3_cl
 def _close_missing(auth, eff_dir, key):
     """A second effect step with no completion makes closure refuse (then the
     step is completed so the demo can close the run)."""
-    issue(auth, eff_dir, "r-effect", "s7", "ND0", method("notification-envelope-1.0.0"),
-          {"customer_ref": "c-2", "document_id": "d-2"}, {"envelope": {"to": "c-2", "document_id": "d-2", "channel": "email"}},
-          DET_ENV, REPLAY, effect=True, idempotency_key=salted_commitment("k2")[0]["commitment"], attempt=1)
+    k2 = salted_commitment("k2")[0]["commitment"]
+    i7 = {"customer_ref": "c-2", "document_id": "d-2"}
+    ic, isalt = salted_commitment(i7)
+    a = auth.authorize_step("r-effect", "s7", decision="allow", policy_version=sha(b"policy-v1"), intended_inputs=ic,
+                            idempotency_key=k2, attempt=1)
+    (eff_dir / "authorization-s7.dec.json").write_text(json.dumps(a, indent=2, sort_keys=True))
+    o7 = {"envelope": {"to": "c-2", "document_id": "d-2", "channel": "email"}}
+    oc, osalt = salted_commitment(o7)
+    c = auth.issue_step("r-effect", "s7", "ND0", method("notification-envelope-1.0.0"), ic, oc, DET_ENV, REPLAY,
+                        effect=True, idempotency_key=k2, attempt=1)
+    write_step(eff_dir, c, i7, isalt, o7, osalt)
     try:
         auth.issue_run("r-effect", "demo/1")
     finally:
@@ -184,6 +197,7 @@ def main():
     try:
         store = AuthorityStore(tmp / ".dec-authority")
         k1 = store.init("operator.example")
+        p1 = store.init_policy_authority("policy.operator.example")     # H1: the policy authority's key, same process
         registry = {}
         for p in sorted(METHODS.glob("*.json")):
             registry[sha(p.read_bytes())] = {"profile": "det-runtime-profile-1", "ref": "methods/" + p.stem.rsplit("-", 1)[0]}
@@ -207,6 +221,9 @@ def main():
         tb = json.loads(bundle.read_text())
         expect("trust bundle is dec-trust/0.2 with flow_registries[]",
                tb["format"] == "dec-trust/0.2" and tb["flow_registries"][0]["ref"] == "flows/")
+        expect(f"trust bundle carries policy_authorities[] ({p1}), disjoint from keys[] ({k1})",
+               tb["policy_authorities"][0]["key_id"] == p1 and tb["policy_authorities"][0]["id"] == "policy.operator.example"
+               and p1 not in {k["key_id"] for k in tb["keys"]})
 
         # 3: level-rule refusals (unchanged from v0.1)
         refused("ND0 for unregistered method", "nd0-unregistered", lambda: auth.issue_step(
@@ -265,20 +282,48 @@ def main():
                rc == 0 and "class-downgrade" in out and "step-s4.dec.json: declared ND0, issued ND2" in out
                and "verified-attested  s3  class=ND1" in out and "FAILED" not in out)
 
-        # 4b (H4): completion evidence and attempts — complete_step chains a completion after an effect step;
-        #          attempt 2 after an `unknown` completion is REFUSED until a `reconciled` completion exists
+        # 4a (H1): an effect step needs a preceding `allow` from the policy authority (gate 2f); a deny is
+        #          chained as evidence and never authorizes; the record is signed with the policy key
         key = salted_commitment("quote-issue:demo:s6:notify")[0]["commitment"]
         eff_dir = tmp / "runE"; eff_dir.mkdir()
-        issue(auth, eff_dir, "r-effect", "s6", "ND0", method("notification-envelope-1.0.0"),
-              {"customer_ref": "c-1", "document_id": "d-1"}, {"envelope": {"to": "c-1", "document_id": "d-1", "channel": "email"}},
-              DET_ENV, REPLAY, effect=True, idempotency_key=key, attempt=1)
+        s6_in = {"customer_ref": "c-1", "document_id": "d-1"}
+        s6_out = {"envelope": {"to": "c-1", "document_id": "d-1", "channel": "email"}}
+        refused("s6 (effect step) with no authorization evidence in the chain", "effect-without-authorization",
+                lambda: issue(auth, eff_dir, "r-effect", "s6", "ND0", method("notification-envelope-1.0.0"), s6_in, s6_out,
+                              DET_ENV, REPLAY, effect=True, idempotency_key=key, attempt=1))
+        ic, isalt = salted_commitment(s6_in)
+        deny = auth.authorize_step("r-deny", "s6", decision="deny", reason="policy-unavailable", policy_version=sha(b"policy-v1"),
+                                   intended_inputs=ic, idempotency_key=key, attempt=1)
+        expect("deny chained as evidence, signed by the policy authority key",
+               deny["kind"] == "authorization" and deny["decision"]["decision"] == "deny" and deny["issuer"]["key_id"] == p1)
+        refused("s6 after a deny", "effect-without-authorization",
+                lambda: auth.issue_step("r-deny", "s6", "ND0", method("notification-envelope-1.0.0"), ic, salted_commitment(s6_out)[0],
+                                        DET_ENV, REPLAY, effect=True, idempotency_key=key, attempt=1))
+        allow = auth.authorize_step("r-effect", "s6", decision="allow", policy_version=sha(b"policy-v1"), intended_inputs=ic,
+                                    idempotency_key=key, attempt=1)
+        (eff_dir / "authorization-s6.dec.json").write_text(json.dumps(allow, indent=2, sort_keys=True))
+        refused("s6 whose inputs differ from the allow's intended_inputs", "effect-without-authorization",
+                lambda: auth.issue_step("r-effect", "s6", "ND0", method("notification-envelope-1.0.0"), salted_commitment(s6_in)[0],
+                                        salted_commitment(s6_out)[0], DET_ENV, REPLAY, effect=True, idempotency_key=key, attempt=1))
+        oc, osalt = salted_commitment(s6_out)
+        c6 = auth.issue_step("r-effect", "s6", "ND0", method("notification-envelope-1.0.0"), ic, oc,
+                             DET_ENV, REPLAY, effect=True, idempotency_key=key, attempt=1)
+        write_step(eff_dir, c6, s6_in, isalt, s6_out, osalt)
+        expect("s6 accepted after the matching allow (chain: authorization 1, certificate 2)",
+               c6["chain"]["position"] == 2 and c6["inputs"]["commitment"] == allow["intended_inputs"]["commitment"])
+
+        # 4b (H4): completion evidence and attempts — complete_step chains a completion after an effect step;
+        #          attempt 2 after an `unknown` completion is REFUSED until a `reconciled` completion exists
         comp = auth.complete_step("r-effect", "s6", status="unknown", outputs_commitment=salted_commitment({"error": "timeout"})[0],
                                   idempotency_key=key, attempt=1)
         (eff_dir / "completion-s6.dec.json").write_text(json.dumps(comp, indent=2, sort_keys=True))
-        expect("completion evidence chained after the effect step (kind completion, position 2, status unknown)",
-               comp["kind"] == "completion" and comp["chain"]["position"] == 2 and comp["status"] == "unknown")
+        expect("completion evidence chained after the effect step (kind completion, position 3, status unknown)",
+               comp["kind"] == "completion" and comp["chain"]["position"] == 3 and comp["status"] == "unknown")
+        ic2 = salted_commitment({"a": 1})[0]
+        auth.authorize_step("r-effect", "s6", decision="allow", policy_version=sha(b"policy-v1"), intended_inputs=ic2,
+                            idempotency_key=key, attempt=2)
         refused("s6 attempt 2 after an unknown completion (B17)", "retry-without-reconciliation", lambda: auth.issue_step(
-            "r-effect", "s6", "ND0", method("notification-envelope-1.0.0"), salted_commitment({"a": 1})[0],
+            "r-effect", "s6", "ND0", method("notification-envelope-1.0.0"), ic2,
             salted_commitment({"b": 2})[0], DET_ENV, REPLAY, effect=True, idempotency_key=key, attempt=2))
         rec = auth.complete_step("r-effect", "s6", status="reconciled", outputs_commitment=salted_commitment({"delivered": True})[0],
                                  external_ref=salted_commitment({"message_id": "m-1"})[0]["commitment"], idempotency_key=key, attempt=1)
@@ -287,10 +332,12 @@ def main():
                 lambda: _close_missing(auth, eff_dir, key))
         run_e = auth.issue_run("r-effect", "demo/1", outcome="allow", termination="completed")
         (eff_dir / "run.dec.json").write_text(json.dumps(run_e, indent=2, sort_keys=True))
+        for name, m in (("authorization-s6.attempt-2.dec.json", auth._members("r-effect")[3]),):
+            (eff_dir / name).write_text(json.dumps(m, indent=2, sort_keys=True))
         rc, out = verify(eff_dir, bundle)
-        expect("effect run verifies: chain crosses kinds (head = reconciled completion); no finding",
+        expect("effect run verifies from the bundle (authorization resolved in policy_authorities[]); chain crosses kinds; no finding",
                rc == 0 and run_e["head"] != run_e["manifest"]["steps"][-1]["cert_digest"] and "FINDING" not in out
-               and "status=reconciled" in out)
+               and "status=reconciled" in out and "decision=allow" in out)
 
         # 4c (D13): hosted methods — ND0 hosted REFUSED; ND1 hosted accepted only for the entered configuration record
         import make_example as me

@@ -40,8 +40,10 @@ def effect_run(m, name, trace=TRACE, *, completions=("completed",), attempts=1, 
     per_attempt = completions if completions and isinstance(completions[0], tuple) else (completions,)
     for n in range(1, attempts + 1):
         nm, i, o = S6
+        _, intended = m.authorize(d, trace, "s6", i, attempt=n, **({"flow": dfl("s6")} if flow else {}), trace_id=trace,
+                                  idempotency_key=KEY)
         m.step(d, trace, "s6", "ND0", method(nm), i, o, **({"flow": dfl("s6")} if flow else {}), trace_id=trace,
-               effect=True, idempotency_key=KEY, attempt=n)
+               effect=True, idempotency_key=KEY, attempt=n, intended=intended)
         for st in (per_attempt[n - 1] if n - 1 < len(per_attempt) else ()):
             m.complete(d, trace, "s6", st, {"delivered": st == "completed"}, external_ref={"message_id": "m-1"},
                        **({"flow": dfl("s6")} if flow else {}), trace_id=trace, idempotency_key=KEY, attempt=n)
@@ -56,7 +58,7 @@ def test_schema_completion_and_attempt_fields(dminter):
     comp = json.loads((d / "completion-s6.dec.json").read_text())
     assert comp["kind"] == "completion" and comp["status"] == "completed" and errors(comp) == []
     assert comp["subject"]["idempotency_key_commitment"] == KEY and comp["subject"]["attempt_id"] == 1
-    assert comp["chain"]["position"] == 7 and "external_ref_commitment" in comp
+    assert comp["chain"]["position"] == 8 and "external_ref_commitment" in comp     # s1-s5, authorization 6, s6 7, completion 8
     s6 = json.loads((d / "step-s6.dec.json").read_text())
     assert s6["subject"]["idempotency_key_commitment"] == KEY and s6["subject"]["attempt_id"] == 1
     assert run["head"] == da.cert_digest(comp)                       # head = last member of any kind
@@ -88,17 +90,17 @@ def test_schema_completion_and_attempt_fields(dminter):
 
 def test_chain_walk_crosses_kinds_and_completion_is_listed(dminter, degraded_registry, capsys):
     d, run = effect_run(dminter, "r")
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey, "--flow-registry", degraded_registry)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle, "--flow-registry", degraded_registry)
     assert rc == 0, out
-    assert "(6 step certificate(s) + 1 evidence artifact(s) + run certificate)" in out
+    assert "(6 step certificate(s) + 2 evidence artifact(s) + run certificate)" in out
     assert "verified-replayed  s6  class=ND0  method=methods/notification-envelope@1.0.0  flow=quote-degrade@1.0.0/s6  attempt=1" in out
     assert "completion         s6  status=completed  attempt=1  completion-s6.dec.json  external_ref committed" in out
-    assert "effect evidence (step 1d): (d) completion/attempts checked on 1 effect step(s)" in out
+    assert "(d) completion/attempts checked on 1 effect step(s)" in out
     assert "RUN VERDICT: verified" in out and "NOTE" not in out and "FINDING" not in out
     # tamper with the completion: its signature fails and the chain after it (the head) breaks
     comp = json.loads((d / "completion-s6.dec.json").read_text()); comp["status"] = "failed"
     dump(d / "completion-s6.dec.json", comp)
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle)
     assert rc == 1 and "signature-invalid      completion-s6.dec.json" in out and "head does not match" in out
 
 
@@ -106,18 +108,20 @@ def test_completion_missing_is_a_note_and_completion_none_is_the_alternative(dmi
     # the authority refuses to close silently over a missing completion...
     d = dminter.run_dir("r")
     nm, i, o = S6
-    dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=1)
+    _, intended = dminter.authorize(d, TRACE, "s6", i, trace_id=TRACE, idempotency_key=KEY)
+    dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=1,
+                 intended=intended)
     with pytest.raises(da.PolicyError) as ei:
         dminter.auth.issue_run(TRACE, "a/1")
     assert ei.value.reason == "completion-missing"
     # ...and writes completion: none with the runtime's reason when given
     run = dminter.close(d, TRACE, completion_none={"s6": "component report never arrived; run closed by operator"})
     assert run["manifest"]["steps"][0]["completion"] == {"status": "none", "reason": "component report never arrived; run closed by operator"}
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle)
     assert rc == 0 and "completion-missing" not in out
     # a run closed around the gate without either is the informational note completion-missing, not a failure
     r = copy.deepcopy(run); del r["manifest"]["steps"][0]["completion"]; dminter.resign(r); dump(d / "run.dec.json", r)
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle)
     assert rc == 0
     assert "NOTE      completion-missing     step-s6.dec.json: effect step s6 attempt 1 has no completion evidence" in out
     assert "RUN VERDICT: verified" in out
@@ -127,20 +131,20 @@ def test_completion_none_beside_completion_evidence_is_chain_broken(dminter, cap
     d, run = effect_run(dminter, "r")
     r = copy.deepcopy(run); r["manifest"]["steps"][5]["completion"] = {"status": "none", "reason": "lie"}
     dminter.resign(r); dump(d / "run.dec.json", r)
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle)
     assert rc == 1 and "chain-broken           run.dec.json: manifest entry s6 records completion: none although completion evidence follows" in out
 
 
 def test_retry_after_failed_or_reconciled_is_clean(dminter, degraded_registry, capsys):
     d, run = effect_run(dminter, "r", completions=(("failed",), ("completed",)), attempts=2,
                         closure={"outcome": "allow", "termination": "completed", "via": {}})
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey, "--flow-registry", degraded_registry)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle, "--flow-registry", degraded_registry)
     assert rc == 0 and "FINDING" not in out, out
     assert "realized: s1 s2 s3 s4 s5 s6×2" in out and "reading:  convergent" in out   # attempts collapse into one s6
     assert (d / "step-s6.attempt-2.dec.json").exists() and (d / "disclosure" / "s6.attempt-2-inputs.json").exists()
     assert "verified-replayed  s6  class=ND0  method=methods/notification-envelope@1.0.0  flow=quote-degrade@1.0.0/s6  attempt=2" in out
     d2, run2 = effect_run(dminter, "r2", trace="0" * 32, completions=(("unknown", "reconciled"), ("completed",)), attempts=2)
-    rc, out = run_verifier(capsys, "--dir", d2, "--pubkey", dminter.pubkey)
+    rc, out = run_verifier(capsys, "--dir", d2, "--trust-bundle", dminter.bundle)
     assert rc == 0 and "FINDING" not in out
 
 
@@ -148,28 +152,35 @@ def test_retry_without_reconciliation_is_the_finding_and_exit_3(dminter, capsys)
     # the authority refuses attempt 2 after unknown...
     d = dminter.run_dir("r")
     nm, i, o = S6
-    dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=1)
+    _, intended = dminter.authorize(d, TRACE, "s6", i, trace_id=TRACE, idempotency_key=KEY)
+    dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=1,
+                 intended=intended)
     dminter.complete(d, TRACE, "s6", "unknown", {"error": "timeout"}, trace_id=TRACE, idempotency_key=KEY, attempt=1)
+    _, intended2 = dminter.authorize(d, TRACE, "s6", i, attempt=2, trace_id=TRACE, idempotency_key=KEY)
     with pytest.raises(da.PolicyError) as ei:
-        dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=2)
+        dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=2,
+                     intended=intended2)
     assert ei.value.reason == "retry-without-reconciliation" and "seen: unknown" in ei.value.detail
     # ...and with no completion at all; attempt 1 itself never needs a predecessor
+    other = dminter.run_dir("other")
+    _, intended_o = dminter.authorize(other, "r-other", "s6", i, attempt=2, idempotency_key=KEY)
     with pytest.raises(da.PolicyError):
-        dminter.step(d, "r-other", "s6", "ND0", method(nm), i, o, effect=True, idempotency_key=KEY, attempt=2)
+        dminter.step(other, "r-other", "s6", "ND0", method(nm), i, o, effect=True, idempotency_key=KEY, attempt=2, intended=intended_o)
     # signed around the gate: the verifier reports exactly the finding, evidence verified, exit 3
     a1 = json.loads((d / "step-s6.dec.json").read_text())
-    comp = json.loads((d / "completion-s6.dec.json").read_text())
-    a2 = copy.deepcopy(a1); a2["subject"]["attempt_id"] = 2
-    a2["chain"] = {"position": 3, "prev": da.cert_digest(comp)}
+    authz2 = json.loads((d / "authorization-s6.attempt-2.dec.json").read_text())
+    a2 = copy.deepcopy(a1); a2["subject"]["attempt_id"] = 2; a2["inputs"] = intended2[0]
+    a2["chain"] = {"position": 5, "prev": da.cert_digest(authz2)}
     dminter.resign(a2); dump(d / "step-s6.attempt-2.dec.json", a2)
+    disc = json.loads((d / "disclosure" / "s6-inputs.json").read_text())
+    dump(d / "disclosure" / "s6.attempt-2-inputs.json", {"payload": disc["payload"], "salt": intended2[1]})
     import shutil
-    shutil.copyfile(d / "disclosure" / "s6-inputs.json", d / "disclosure" / "s6.attempt-2-inputs.json")
     shutil.copyfile(d / "disclosure" / "s6-outputs.json", d / "disclosure" / "s6.attempt-2-outputs.json")
-    members = [a1, comp, a2]
-    dminter.auth._chains[TRACE] = (4, da.cert_digest(a2), members)        # continue through the authority
+    members = dminter.auth._members(TRACE) + [a2]
+    dminter.auth._chains[TRACE] = (len(members) + 1, da.cert_digest(a2), members)   # continue through the authority
     dminter.complete(d, TRACE, "s6", "completed", {"delivered": True}, trace_id=TRACE, idempotency_key=KEY, attempt=2)
     dminter.close(d, TRACE)
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle)
     assert rc == 3, out
     assert out.count("  FINDING ") == 1 and "  FAILED " not in out and "NOTE" not in out
     assert ("FINDING   retry-without-reconciliation step-s6.attempt-2.dec.json: attempt 2 of s6 is not preceded by a "
@@ -178,7 +189,7 @@ def test_retry_without_reconciliation_is_the_finding_and_exit_3(dminter, capsys)
     assert "1 finding(s) from steps 1c/1d: retry-without-reconciliation" in out
     # a finding never hides an evidence failure: break a signature and the verdict is FAILED, the finding still listed
     a1["issued_at"] = "2026-10-14T00:00:00Z"; dump(d / "step-s6.dec.json", a1)
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle)
     assert rc == 1 and "RUN VERDICT: FAILED" in out and "also 1 finding(s) from steps 1c/1d: retry-without-reconciliation" in out
 
 
@@ -187,11 +198,16 @@ def test_retry_without_reconciliation_is_the_finding_and_exit_3(dminter, capsys)
 def test_gate_2i_attempts_exceeded_and_completion_unmatched(dminter):
     d = dminter.run_dir("r")
     nm, i, o = S6
+
+    def authorized(n):
+        return dminter.authorize(d, TRACE, None, i, attempt=n, flow=dfl("s6"), trace_id=TRACE, idempotency_key=KEY)[1]
     for n, st in ((1, "failed"), (2, "failed"), (3, "failed")):
-        dminter.step(d, TRACE, None, "ND0", method(nm), i, o, flow=dfl("s6"), trace_id=TRACE, idempotency_key=KEY, attempt=n)
+        dminter.step(d, TRACE, None, "ND0", method(nm), i, o, flow=dfl("s6"), trace_id=TRACE, idempotency_key=KEY, attempt=n,
+                     intended=authorized(n))
         dminter.complete(d, TRACE, None, st, {"delivered": False}, flow=dfl("s6"), trace_id=TRACE, idempotency_key=KEY, attempt=n)
     with pytest.raises(da.PolicyError) as ei:
-        dminter.step(d, TRACE, None, "ND0", method(nm), i, o, flow=dfl("s6"), trace_id=TRACE, idempotency_key=KEY, attempt=4)
+        dminter.step(d, TRACE, None, "ND0", method(nm), i, o, flow=dfl("s6"), trace_id=TRACE, idempotency_key=KEY, attempt=4,
+                     intended=authorized(4))
     assert ei.value.reason == "attempts-exceeded" and "attempts.max 3" in ei.value.detail
     with pytest.raises(da.PolicyError) as ei:                       # a completion with no certificate before it
         dminter.auth.complete_step(TRACE, "s6", status="completed", outputs_commitment=da.salted_commitment({})[0],
@@ -204,11 +220,15 @@ def test_gate_2i_attempts_exceeded_and_completion_unmatched(dminter):
     with pytest.raises(da.PolicyError) as ei:                       # attempt without a key
         dminter.step(d, TRACE, "s7", "ND0", method(nm), i, o, trace_id=TRACE, attempt=2)
     assert ei.value.reason == "schema"
-    # the effect flag is inferred from the declaration: s6 of the degraded flow is effect: true
-    c = dminter.step(d, "r-infer", None, "ND0", method(nm), i, o, flow=dfl("s6"), trace_id=None, idempotency_key=KEY)
+    # the effect flag is inferred from the declaration: s6 of the degraded flow is effect: true (so 2f applies)
+    with pytest.raises(da.PolicyError) as ei:
+        dminter.step(d, "r-infer", None, "ND0", method(nm), i, o, flow=dfl("s6"), trace_id=None, idempotency_key=KEY)
+    assert ei.value.reason == "effect-without-authorization"
+    intended = dminter.authorize(d, "r-infer", None, i, flow=dfl("s6"), idempotency_key=KEY)[1]
+    c = dminter.step(d, "r-infer", None, "ND0", method(nm), i, o, flow=dfl("s6"), trace_id=None, idempotency_key=KEY, intended=intended)
     assert c["subject"]["attempt_id"] == 1
     assert [e["event"] for e in dminter.store.log_entries() if e["event"] == "completed"] == ["completed"] * 3
-    assert all(r["reason"] in ("attempts-exceeded", "completion-unmatched", "schema")
+    assert all(r["reason"] in ("attempts-exceeded", "completion-unmatched", "schema", "effect-without-authorization")
                for r in dminter.store.log_entries() if r["event"] == "refused")
 
 

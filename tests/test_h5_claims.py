@@ -169,15 +169,17 @@ def test_evidence_artifacts_are_not_claim_targets_and_nearest_preceding_wins(dmi
     KEY = da.sha(b"k")
     d = dminter.run_dir("r")
     nm, i, o = ND0_STEPS["s6"]
-    dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=1)
+    _, intended = dminter.authorize(d, TRACE, "s6", i, trace_id=TRACE, idempotency_key=KEY)
+    dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=1, intended=intended)
     dminter.complete(d, TRACE, "s6", "failed", {"e": 1}, trace_id=TRACE, idempotency_key=KEY, attempt=1)
-    c2 = dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=2)
+    _, intended = dminter.authorize(d, TRACE, "s6", i, attempt=2, trace_id=TRACE, idempotency_key=KEY)
+    c2 = dminter.step(d, TRACE, "s6", "ND0", method(nm), i, o, trace_id=TRACE, effect=True, idempotency_key=KEY, attempt=2, intended=intended)
     dminter.complete(d, TRACE, "s6", "completed", {"e": 0}, trace_id=TRACE, idempotency_key=KEY, attempt=2)
     # a claim naming the completion's step id resolves to the nearest preceding step certificate (attempt 2)
     dminter.step(d, TRACE, "s7", "ND2", S5_METHOD, {"t": 1}, {"x": 1}, GEN_ENV, ATTEST, trace_id=TRACE,
                  claims=[{"kind": "citation", "ref": {"step_id": "s6"}, "commitment": c2["outputs"]["commitment"]}])
     dminter.close(d, TRACE)
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle)
     assert rc == 0 and "1 checked, 0 UNCHECKED" in out and "FINDING" not in out
     assert dfl("s6")["id"] == "quote-degrade"
 

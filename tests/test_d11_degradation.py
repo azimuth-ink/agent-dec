@@ -227,7 +227,7 @@ def test_issue_run_refuses_undeclared_outcome_and_bad_values(dminter):
 def test_end_to_end_degraded_and_reentry_runs(dminter, degraded_registry, capsys):
     d, certs, run = dminter.quote_run("ok", flow_id="quote-degrade", version="1.0.0",
                                       closure={"outcome": "allow", "termination": "completed", "via": {"s6": "on_fail"}})
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey, "--flow-registry", degraded_registry)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle, "--flow-registry", degraded_registry)
     assert rc == 0, out
     assert "realized: s1 s2 s3 s4 s5 ->s6" in out
     assert "manifest: outcome: allow  termination: completed at " in out
@@ -237,13 +237,13 @@ def test_end_to_end_degraded_and_reentry_runs(dminter, degraded_registry, capsys
     d2, certs2, run2 = dminter.quote_run("re", trace="a" * 32, flow_id="quote-degrade", version="1.0.0",
                                          steps=("s1", "s2", "s3", "s4", "s5", "s6", "s5", "s6"),
                                          closure={"outcome": "allow", "termination": "completed", "via": {"s6": "on_fail"}})
-    rc, out = run_verifier(capsys, "--dir", d2, "--pubkey", dminter.pubkey, "--flow-registry", degraded_registry,
+    rc, out = run_verifier(capsys, "--dir", d2, "--trust-bundle", dminter.bundle, "--flow-registry", degraded_registry,
                            "--require-convergent")
     assert rc == 2 and "RUN VERDICT: verified" in out
     assert "latched re-entry: s5 ran at position 7" in out
     # a manifest without outcome/termination: the rules have nothing to read and are not reported as passed
     d3, certs3, run3 = dminter.quote_run("plain", trace="b" * 32, flow_id="quote-degrade", version="1.0.0")
-    rc, out = run_verifier(capsys, "--dir", d3, "--pubkey", dminter.pubkey, "--flow-registry", degraded_registry)
+    rc, out = run_verifier(capsys, "--dir", d3, "--trust-bundle", dminter.bundle, "--flow-registry", degraded_registry)
     assert rc == 0 and "manifest: no outcome / termination recorded" in out and "not passed" in out
     assert "reading:  convergent" in out
 
@@ -251,11 +251,11 @@ def test_end_to_end_degraded_and_reentry_runs(dminter, degraded_registry, capsys
 def test_end_to_end_block_and_cancelled(dminter, degraded_registry, capsys):
     d, certs, run = dminter.quote_run("blk", flow_id="quote-degrade", version="1.0.0", steps=("s1", "s2", "s3", "s4"),
                                       closure={"outcome": "block", "termination": "completed", "via": {}})
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey, "--flow-registry", degraded_registry)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle, "--flow-registry", degraded_registry)
     assert rc == 0 and "reading:  convergent" in out and "degraded: s4 -> outcome block (on_fail)" in out
     d2, certs2, run2 = dminter.quote_run("can", trace="c" * 32, flow_id="quote-degrade", version="1.0.0",
                                          steps=("s1", "s2", "s3"), closure={"termination": "cancelled"})
-    rc, out = run_verifier(capsys, "--dir", d2, "--pubkey", dminter.pubkey, "--flow-registry", degraded_registry)
+    rc, out = run_verifier(capsys, "--dir", d2, "--trust-bundle", dminter.bundle, "--flow-registry", degraded_registry)
     assert rc == 0 and "reading:  convergent" in out
     assert "note:     termination cancelled recorded: steps not run are not absent" in out
     assert "manifest: termination: cancelled at " in out

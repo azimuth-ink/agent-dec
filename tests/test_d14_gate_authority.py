@@ -46,7 +46,7 @@ def test_reason_is_printed_in_the_reading(dminter, degraded_registry, capsys):
         text.replace("on_fail: { to: s6, latch: true }", "on_fail: { outcome: block }"))
     d, certs, run = dminter.quote_run("g", flow_id="quote-degrade", version="1.0.0", steps=("s1", "s2", "s3", "s4", "s5"),
                                       closure={"outcome": "block", "termination": "completed", "via": {}})
-    rc, out = run_verifier(capsys, "--dir", d, "--pubkey", dminter.pubkey, "--flow-registry", degraded_registry)
+    rc, out = run_verifier(capsys, "--dir", d, "--trust-bundle", dminter.bundle, "--flow-registry", degraded_registry)
     assert rc == 0 and "RUN VERDICT: verified" in out                 # evidence intact; the reading is apart from it
     assert "reading:  divergent(gate-authority: block reached from s5, whose declared class is ND2" in out
     assert dfl("s5")["step"] == "s5"
