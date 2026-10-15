@@ -46,12 +46,16 @@ def test_topology_is_v02_with_flows_node():
     assert nodes["flows"]["component"] == "dec.flow-registry" and nodes["flows"]["group"] == "operator"
     edges = {(e["from"], e["to"]): e["label"] for e in TOPO["edges"]}
     assert edges[("authority", "flows")] == "flow lookup" and edges[("flows", "verifier")] == "flow resolution"
+    # revision 2026-10-11: the two further signers and their edges to the authority and the bundle
+    assert nodes["policy"]["group"] == "operator" and nodes["approvers"]["group"] == "people"
+    assert ("authority", "policy") in edges and ("policy", "authority") in edges and ("approvers", "authority") in edges
+    assert ("policy", "bundle") in edges and ("approvers", "bundle") in edges
 
 
 def test_interactions_mirror_architecture_tables():
     node_ids = {n["id"] for n in TOPO["nodes"]}
     for doc, heading, participants in (
-            (ISSUANCE, "## Issuance (per step) and run closure", {"runtime", "authority", "registry", "flows", "keys", "store"}),
+            (ISSUANCE, "## Issuance (per step) and run closure", {"runtime", "authority", "registry", "flows", "keys", "policy", "store"}),
             (VERIFICATION, "## Verification (offline)", {"verifier", "bundle", "flows", "store", "methods"})):
         assert doc["apiVersion"] == "diagram.spec/v0.2" and doc["kind"] == "Interaction"
         assert doc["base"] == "docs/diagrams/dec-components.topology.yaml" and "flow" not in doc
@@ -59,10 +63,12 @@ def test_interactions_mirror_architecture_tables():
         assert all(p["node"] in node_ids for p in doc["participants"])
         rows = table(heading)
         assert [(m["seq"], m["from"], m["to"], m["event"]) for m in doc["messages"]] == rows
-        assert len(rows) in (13, 15)
+        assert len(rows) in (17, 22)                      # revision 2026-10-11: 15 -> 22 (issuance), 13 -> 17 (verification)
     assert {p["id"]: p["node"] for p in VERIFICATION["participants"]}["methods"] == "registry"
-    assert ISSUANCE["messages"][14]["kind"] == "async"
+    assert ISSUANCE["messages"][-1]["kind"] == "async" and ISSUANCE["messages"][-1]["event"] == "append"
     assert [m["event"] for m in VERIFICATION["messages"]][-2:] == ["evidence_verdict", "conformance_reading"]
+    assert [m["event"] for m in ISSUANCE["messages"]][:3] == ["authorize_step", "sign_decision_record", "decision_record"]
+    assert [m["event"] for m in VERIFICATION["messages"]][5:9] == ["reference_integrity", "load_approvals", "load_children", "effect_evidence"]
 
 
 def test_dg11_negatives_through_vendored_validator(tmp_path, capsys):

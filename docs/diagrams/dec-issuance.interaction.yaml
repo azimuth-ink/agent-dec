@@ -7,10 +7,13 @@
 #
 # No `flow` binding: this is the reference implementation's own interaction,
 # not a business flow. The Interaction kind has no branching construct, so the
-# refusal (seq 5) is a separate message whose event names the condition; the
+# refusal (seq 8) is a separate message whose event names the condition; the
 # prose in architecture.md carries the "otherwise". Event names use the
 # schema's `^[a-z][a-z0-9_]*$` form of the architecture table's hyphenated
-# labels (step-boundary -> step_boundary).
+# labels (step-boundary -> step_boundary). The revision of 2026-10-11 adds the
+# effect-step messages: authorize_step (seq 1-3, before the step boundary; the
+# record is signed by the policy authority) and complete_step (seq 14-17, after
+# the certificate), both chained by the authority.
 apiVersion: diagram.spec/v0.2
 kind: Interaction
 metadata:
@@ -19,10 +22,15 @@ metadata:
   version: 0.2.0
   owner: agent-dec
   description: >
-    Agent runtime -> issuing authority at a step boundary: assemble (chain
-    fields computed by the authority), method-registry and flow-registry
-    lookups (policy gate 2, 2b-2e), refusal with a reason, schema validation,
-    sign-then-digest, chain advance; then run closure (manifest with flow_step,
+    Agent runtime -> issuing authority: for an effect step, authorize_step
+    first (the policy-decision record, assembled with chain fields computed by
+    the authority, signed by the policy authority, chained; a cited
+    human_approval is validated per B11/B15 — gates 2f, 2g, 2h); then the
+    step boundary: assemble, method-registry and flow-registry lookups
+    (policy gate 2, 2b-2e, 2i-2k), refusal with a reason, schema validation,
+    sign-then-digest, chain advance; for an effect step, complete_step
+    (completion evidence, chained); then run closure (manifest with
+    flow_step, via, outcome, termination, children[], completion: none;
     subject.flow / trace_id copied from the bound step certificates) and the
     append to the certificate store.
 base: docs/diagrams/dec-components.topology.yaml
@@ -32,35 +40,49 @@ participants:
   - { id: registry,  node: registry }
   - { id: flows,     node: flows }
   - { id: keys,      node: keys }
+  - { id: policy,    node: policy }
   - { id: store,     node: store }
 messages:
-  # subject (run_id, step_id, class, flow?, trace_id?), method {ref, version, digest}, commitments, environment, evidence — the adapter call of spec/01
-  - { seq: 1,  from: runtime,   to: authority, event: step_boundary,    kind: sync }
+  # EFFECT STEP, before the step boundary (revision 2026-10-11, gates 2f-2h): subject (run_id, step_id, flow?, trace_id?, task_grant, idempotency_key, attempt), decision fields, intended inputs commitment, approval?
+  - { seq: 1,  from: runtime,   to: authority, event: authorize_step,      kind: sync }
+  # the assembled, unsigned policy-decision record (chain fields computed by the authority; approval validated: sod-violation | approval-payload-mismatch | authorization-expired refuse)
+  - { seq: 2,  from: authority, to: policy,    event: sign_decision_record, kind: sync }
+  # the signed record (Ed25519, policy authority key); chained as kind: authorization — its digest is dec.authz_cert_digest on the hosting span
+  - { seq: 3,  from: policy,    to: authority, event: decision_record,     kind: sync }
+  # subject (run_id, step_id, class, flow?, trace_id?, task_grant?, idempotency_key?, attempt?), method {ref, version, digest, kind?}, commitments, environment, evidence, claims?, children? — the adapter call of spec/01
+  - { seq: 4,  from: runtime,   to: authority, event: step_boundary,    kind: sync }
   # chain.position/prev from own run state; subject.step_id set from flow.step when bound — chain fields never accepted from the caller
-  - { seq: 2,  from: authority, to: authority, event: assemble,         kind: sync }
-  # digest -> profile; ND0 requires a det-runtime-* profile
-  - { seq: 3,  from: authority, to: registry,  event: method_lookup,    kind: sync }
-  # flow.id@version -> declared step; only when the request carries subject.flow
-  - { seq: 4,  from: authority, to: flows,     event: flow_lookup,      kind: sync }
-  # reason: nd0-unregistered | model-missing | flow-not-found | method-digest | class-upgrade; caller may degrade the claim
-  - { seq: 5,  from: authority, to: runtime,   event: policy_refused,   kind: sync }
-  # + class_downgrade note to the issuance log when the issued class is less deterministic than declared
-  - { seq: 6,  from: authority, to: authority, event: schema_validate,  kind: sync }
+  - { seq: 5,  from: authority, to: authority, event: assemble,         kind: sync }
+  # digest -> profile; ND0 requires a det-runtime-* profile; ND1 hosted requires profile hosted (2j)
+  - { seq: 6,  from: authority, to: registry,  event: method_lookup,    kind: sync }
+  # flow.id@version -> declared step (effect, attempts.max, outcomes); only when the request carries subject.flow
+  - { seq: 7,  from: authority, to: flows,     event: flow_lookup,      kind: sync }
+  # reason: nd0-unregistered | model-missing | flow-not-found | method-digest | class-upgrade | effect-without-authorization | retry-without-reconciliation | attempts-exceeded | hosted-method | grant; caller may degrade the claim
+  - { seq: 8,  from: authority, to: runtime,   event: policy_refused,   kind: sync }
+  # + class_downgrade note to the issuance log when the issued class is less deterministic than declared; claims[] copied verbatim (2k)
+  - { seq: 9,  from: authority, to: authority, event: schema_validate,  kind: sync }
   # JCS(cert minus signature)
-  - { seq: 7,  from: authority, to: keys,      event: sign,             kind: sync }
+  - { seq: 10, from: authority, to: keys,      event: sign,             kind: sync }
   # Ed25519
-  - { seq: 8,  from: keys,      to: authority, event: signature,        kind: sync }
+  - { seq: 11, from: keys,      to: authority, event: signature,        kind: sync }
   # signed step certificate
-  - { seq: 9,  from: authority, to: runtime,   event: step_certificate, kind: sync }
+  - { seq: 12, from: authority, to: runtime,   event: step_certificate, kind: sync }
   # prev = sha256(JCS(signed cert)) — the digest the hosting span records as dec.step_cert_digest
-  - { seq: 10, from: authority, to: authority, event: advance_chain,    kind: sync }
-  # run_id, agent_version
-  - { seq: 11, from: runtime,   to: authority, event: close_run,        kind: sync }
-  # [step_id, class, cert_digest, flow_step?]*; head = digest of final step; subject.flow/trace_id copied from the bound step certificates (refuse if they disagree)
-  - { seq: 12, from: authority, to: authority, event: build_manifest,   kind: sync }
+  - { seq: 13, from: authority, to: authority, event: advance_chain,    kind: sync }
+  # EFFECT STEP, after it (2i): status completed | failed | unknown | reconciled, outputs commitment, external_ref?; refused completion-unmatched when no certificate precedes it
+  - { seq: 14, from: runtime,   to: authority, event: complete_step,    kind: sync }
+  # completion evidence (kind: completion), chained; same sign-then-digest rule
+  - { seq: 15, from: authority, to: keys,      event: sign,             kind: sync }
+  - { seq: 16, from: keys,      to: authority, event: signature,        kind: sync }
+  # signed completion evidence; its digest is dec.completion_cert_digest on the hosting span
+  - { seq: 17, from: authority, to: runtime,   event: completion_evidence, kind: sync }
+  # run_id, agent_version, outcome?, termination?, terminated_at?, via?, completion_none?
+  - { seq: 18, from: runtime,   to: authority, event: close_run,        kind: sync }
+  # [step_id, class, cert_digest, flow_step?, via?, completion?]*; head = digest of the final member of any kind; outcome checked against the declared outcomes (outcome-undeclared); children[] aggregated; completion-missing refused; subject.flow/trace_id copied from the bound step certificates (refuse if they disagree)
+  - { seq: 19, from: authority, to: authority, event: build_manifest,   kind: sync }
   # run certificate, same sign-then-digest rule
-  - { seq: 13, from: authority, to: keys,      event: sign,             kind: sync }
+  - { seq: 20, from: authority, to: keys,      event: sign,             kind: sync }
   # signed run certificate; its digest is dec.run_cert_digest on the trigger span
-  - { seq: 14, from: authority, to: runtime,   event: run_certificate,  kind: sync }
-  # step certs + run cert
-  - { seq: 15, from: runtime,   to: store,     event: append,           kind: async }
+  - { seq: 21, from: authority, to: runtime,   event: run_certificate,  kind: sync }
+  # step certs + evidence artifacts + run cert (+ approvals beside the chain)
+  - { seq: 22, from: runtime,   to: store,     event: append,           kind: async }

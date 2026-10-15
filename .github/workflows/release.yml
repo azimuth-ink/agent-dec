@@ -17,7 +17,14 @@ jobs:
           python3 -m pytest -q
           python3 tools/verify_dec.py
           python3 tools/verify_dec.py --dir examples/flow-bound --flow-registry examples/flow-bound/flows --require-convergent
+          python3 tools/verify_dec.py --dir examples/hosted
+          for v in s5-degraded s6-reconciled s6-approval; do python3 tools/verify_dec.py --dir examples/flow-bound/variants/$v --flow-registry examples/flow-bound/flows --require-convergent; done
+          python3 tools/verify_dec.py --dir examples/flow-bound/cancelled/parent --flow-registry examples/flow-bound/flows --runs-dir examples/flow-bound/cancelled --require-convergent
           if python3 tools/verify_dec.py --dir examples/flow-bound/negative --flow-registry examples/flow-bound/flows; then echo "negative example must fail" >&2; exit 1; fi
+          for n in claim-commitment-mismatch effect-without-authorization sod-violation approval-payload-mismatch retry-without-reconciliation; do
+            if python3 tools/verify_dec.py --dir examples/flow-bound/negative/$n --flow-registry examples/flow-bound/flows; then echo "negative $n must fail" >&2; exit 1; fi
+          done
+          if python3 tools/verify_dec.py --dir examples/flow-bound/negative/cancellation-not-propagated/parent --flow-registry examples/flow-bound/flows --runs-dir examples/flow-bound/negative/cancellation-not-propagated; then echo "negative cancellation-not-propagated must fail" >&2; exit 1; fi
           python3 tools/authority_demo.py
           python3 tools/check_topology.py
       - name: Build source archive

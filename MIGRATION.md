@@ -4,6 +4,63 @@ Short version: **a v0.1 certificate needs nothing to keep verifying.** To
 *become* v0.2 it needs `dec_version: "0.2"` — and the new binding fields only
 if the run executed a declared flow. Every new field is optional.
 
+## Revision of 2026-10-11 within v0.2 (implemented 2026-10-14; software stays 0.2.0)
+
+**Nothing changes for an existing artifact.** Every field the revision adds
+is optional and every certificate, run certificate and trust bundle valid
+before it validates and verifies unchanged — including the retained v0.1
+fixture and the Wave 2 `quote-issue@2.0.0` shapes. What is new, for an
+operator who adopts the mechanisms:
+
+- **Effect steps.** Declare `effect: true` in the flow (or pass
+  `effect=True`). Before the step, `Authority.authorize_step(...)` chains a
+  policy-decision record signed by the policy authority's key
+  (`AuthorityStore.init_policy_authority()` / CLI `init-policy-authority`;
+  published as `policy_authorities[]`); the step certificate then carries
+  `subject.idempotency_key_commitment` and `subject.attempt_id` and reuses
+  the record's `intended_inputs` commitment as its `inputs.commitment`;
+  after the step, `Authority.complete_step(...)` chains completion evidence.
+  Gate 2f refuses an effect-step certificate with no preceding matching
+  `allow`; closure refuses `completion-missing` unless you pass
+  `completion_none={step_id: reason}`.
+- **Approvals.** A `human_approval` attestation is signed with the
+  approver's own key (`sign_approval(...)`, `MemoryKeyProvider` for tests),
+  registered with `AuthorityStore.register_approver()` (CLI
+  `register-approver`; published as `approvers[]`), and cited through
+  `authorize_step(..., approval=<doc>)`. Store it beside the chain as
+  `approvals/<sha256 hex of the signed attestation>.json`.
+- **Grants and children.** Pass `task_grant=<digest>` to every issue /
+  authorize / complete call of a run (gate 2h refuses a differing or missing
+  value once the run has one) and `children=[{run_id,
+  task_grant_commitment}]` on a spawning step; closure aggregates
+  `manifest.children[]`. Keep child runs where `--runs-dir` can find them
+  (`<dir>/<run_id>/run.dec.json`, or any layout — the verifier indexes every
+  `run.dec.json` below the directory by `subject.run_id`).
+- **Closure fields.** `issue_run(..., outcome=, termination=,
+  terminated_at=, via={step_id: "on_fail" | ["on_fail", "primary"]})`.
+  `outcome` must be a declared outcome of the resolved flow (default set
+  `allow, block, clarify, review, error`).
+- **Claims.** `issue_step(..., claims=[...])`; for a path-level claim,
+  publish the field's salt in the referenced step's outputs disclosure file
+  (`fields: {"/decision": "<salt>"}`) so the verifier can check it.
+- **Hosted methods.** `method.kind: "hosted"` with the configuration
+  record's digest, class ND1 (never ND0), evidence `configuration_record`
+  with `replay: "none"`; enter the digest in the method map with profile
+  `hosted`.
+- **Verifier.** `--trust-bundle` is needed to verify authorization evidence
+  and approvals (a single `--pubkey` resolves `keys[]` only); new inputs
+  `--approvals DIR` (default `<dir>/approvals`) and `--runs-dir DIR`; new
+  exit code **3** = evidence verified but findings from steps 1c/1d (the run
+  is `NOT CLEAN`); the default key material is now `trust-bundle.json`
+  beside the run or in an ancestor directory, else `issuer-pubkey.pem`.
+- **File layout of a run directory.** Besides `step-<sid>.dec.json` and
+  `run.dec.json`: `authorization-<sid>[.attempt-<n>].dec.json`,
+  `completion-<sid>[.attempt-<n>][.<status>].dec.json`,
+  `step-<sid>.attempt-<n>.dec.json` for retries (disclosure files
+  `<sid>.attempt-<n>-inputs.json` / `-outputs.json`), `approvals/<digest
+  hex>.json`. File names are informational — the verifier orders members by
+  `chain.position` and classifies them by `kind`.
+
 ## Certificates (`dec_version` `"0.1"` → `"0.2"`)
 
 **What still works unchanged.** A `"0.1"` step or run certificate validates

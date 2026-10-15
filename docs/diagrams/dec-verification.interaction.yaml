@@ -3,7 +3,9 @@
 # "Verification (offline)", bound to the node ids of
 # dec-components.topology.yaml and validated in CI by the companion
 # validator's DG11 rule (tools/check_topology.py). Replaces the v0.1 Mermaid
-# sequence diagram (resolution F).
+# sequence diagram (resolution F). The revision of 2026-10-11 adds
+# reference_integrity (step 1c), load_approvals / load_children and
+# effect_evidence (step 1d) between flow_binding_declared and resolve_key.
 #
 # `methods` is a participant for the method artifacts, bound to the `registry`
 # node (the artifacts the registry's digests name); DG11 permits several
@@ -18,12 +20,17 @@ metadata:
   version: 0.2.0
   owner: agent-dec
   description: >
-    Verifier loads a run from the store; structural check (step 1); flow
-    binding, internal half FB1-FB3 and, with a registry, declared half FB4
-    (step 1b); key resolution from the trust bundle and signature check (step
-    2); disclosure (step 3); method fetch and ND0 replay (step 4); evidence
-    verdict (step 5); then the conformance reading, printed after and apart
-    from the evidence verdict, which it never changes.
+    Verifier loads a run (every chain member of any kind) from the store;
+    structural check (step 1); flow binding, internal half FB1-FB3 and, with
+    a registry, declared half FB4 (step 1b); reference integrity over the
+    claims manifests (step 1c); effect evidence — authorization, approval
+    (loaded beside the chain), grants and children (child runs loaded from
+    --runs-dir), completion and attempts (step 1d); key resolution from the
+    trust bundle by issuer class and signature check (step 2); disclosure
+    (step 3); method fetch and ND0 replay, never for a hosted method (step 4);
+    evidence verdict with the findings beside it (step 5); then the
+    conformance reading, printed after and apart from the evidence verdict,
+    which it never changes.
 base: docs/diagrams/dec-components.topology.yaml
 participants:
   - { id: verifier, node: verifier }
@@ -32,29 +39,37 @@ participants:
   - { id: store,    node: store }
   - { id: methods,  node: registry }
 messages:
-  # step-*.dec.json + run.dec.json (dec_version 0.2; 0.1 accepted with a warning)
+  # *.dec.json chain members (step certificates, kind: authorization | completion) + run.dec.json (dec_version 0.2; 0.1 accepted with a warning)
   - { seq: 1,  from: verifier, to: store,    event: load,                   kind: sync }
-  # schema; chain arithmetic; manifest/head binding — step 1
+  # schema; chain arithmetic across kinds; manifest/head binding; manifest children[] aggregation — step 1
   - { seq: 2,  from: verifier, to: verifier, event: structural,             kind: sync }
   # FB1-FB3: step_id == flow.step; run cert flow/trace_id agree with every step; manifest flow_step mirrors; run_id vs trace_id (explicit-run-id note) — step 1b, first half; only when subject.flow present
   - { seq: 3,  from: verifier, to: verifier, event: flow_binding_internal,  kind: sync }
-  # flow.id@version -> declared steps — step 1b, second half; only with --flow-registry or a bundle flow_registries[] entry; otherwise FB4 reported unchecked
+  # flow.id@version -> declared steps (effect, attempts, outcomes, cancel_propagation_s, max_decision_age_s) — step 1b, second half; only with --flow-registry or a bundle flow_registries[] entry; otherwise FB4 reported unchecked
   - { seq: 4,  from: verifier, to: flows,    event: flow_resolve,           kind: sync }
   # FB4: step exists; ND0/ND1 method digest equals declared; class not more deterministic than declared (class-downgrade note otherwise) -> flow-binding-mismatch on failure
   - { seq: 5,  from: verifier, to: verifier, event: flow_binding_declared,  kind: sync }
-  # (issuer.id, key_id)
-  - { seq: 6,  from: verifier, to: bundle,   event: resolve_key,            kind: sync }
-  # unknown / revoked / issued_at outside window -> FAIL (named reason)
-  - { seq: 7,  from: verifier, to: verifier, event: key_fail,               kind: sync }
-  # Ed25519 over JCS(cert minus signature) — step 2
-  - { seq: 8,  from: verifier, to: verifier, event: verify_signature,       kind: sync }
-  # recompute salted commitments per field (when payload + salt provided) — step 3
-  - { seq: 9,  from: verifier, to: verifier, event: disclosure,             kind: sync }
-  # by digest (ND0 with disclosed inputs) — step 4
-  - { seq: 10, from: verifier, to: methods,  event: fetch_method,           kind: sync }
+  # claims[]: ref resolves to an earlier step certificate (claim-unreferenced, claim-order); commitment equals the referenced output or the disclosed field (claim-commitment-mismatch; unchecked without disclosure) — step 1c
+  - { seq: 6,  from: verifier, to: verifier, event: reference_integrity,    kind: sync }
+  # approvals/<digest>.json cited by decision.approval_ref (or --approvals); unchecked when absent — step 1d(b)
+  - { seq: 7,  from: verifier, to: store,    event: load_approvals,         kind: sync }
+  # child run certificates named by manifest.children[] from --runs-dir; unchecked when absent — step 1d(c)
+  - { seq: 8,  from: verifier, to: store,    event: load_children,          kind: sync }
+  # (a) authorization: effect-without-authorization | authorization-expired | authorization-stale; (b) approval: sod-violation | approval-payload-mismatch | authorization-expired; (c) grants (reason grant) and children: cancellation-not-propagated; (d) completion (note completion-missing) and attempts: retry-without-reconciliation — step 1d; findings beside verdicts
+  - { seq: 9,  from: verifier, to: verifier, event: effect_evidence,        kind: sync }
+  # (issuer.id, key_id) in the class the member's kind needs: keys[] (step certificates, completions, run), policy_authorities[] (authorization), approvers[] (human_approval)
+  - { seq: 10, from: verifier, to: bundle,   event: resolve_key,            kind: sync }
+  # unknown / wrong class / revoked / issued_at outside window -> FAIL (named reason); an approval with no approvers[] key is sod-violation
+  - { seq: 11, from: verifier, to: verifier, event: key_fail,               kind: sync }
+  # Ed25519 over JCS(member minus signature) — step 2
+  - { seq: 12, from: verifier, to: verifier, event: verify_signature,       kind: sync }
+  # recompute salted commitments per field (when payload + salt provided); per-field salts for path-level claims — step 3
+  - { seq: 13, from: verifier, to: verifier, event: disclosure,             kind: sync }
+  # by digest (ND0 with disclosed inputs); a hosted method's configuration record is digest-validated, never executed — step 4
+  - { seq: 14, from: verifier, to: methods,  event: fetch_method,           kind: sync }
   # bit-replay in mini det-runtime; compare outputs
-  - { seq: 11, from: verifier, to: verifier, event: replay,                 kind: sync }
-  # per-step {verified-replayed | verified-attested | disclosed-mismatch | chain-broken | signature-invalid | flow-binding-mismatch}; run verdict = weakest step — step 5
-  - { seq: 12, from: verifier, to: verifier, event: evidence_verdict,       kind: sync }
-  # convergent | absent(...) | divergent(off-plan ...), from the manifest's flow_step order against the declared DAG; printed AFTER and apart from the evidence verdict; never changes it — only with a resolved flow
-  - { seq: 13, from: verifier, to: verifier, event: conformance_reading,    kind: sync }
+  - { seq: 15, from: verifier, to: verifier, event: replay,                 kind: sync }
+  # per-step {verified-replayed | verified-attested | disclosed-mismatch | chain-broken | signature-invalid | flow-binding-mismatch}; run verdict = weakest step; findings listed beside it (NOT CLEAN, exit 3) — step 5
+  - { seq: 16, from: verifier, to: verifier, event: evidence_verdict,       kind: sync }
+  # convergent | absent(...) | divergent(off-plan | repeat | order | degradation | latched re-entry | outcome | gate-authority | attempts-exceeded | cancellation-not-propagated ...), from the manifest's flow_step/via order, outcome and termination against the declared DAG; printed AFTER and apart from the evidence verdict; never changes it — only with a resolved flow
+  - { seq: 17, from: verifier, to: verifier, event: conformance_reading,    kind: sync }

@@ -15,6 +15,131 @@ Implements DEC specification v0.2 (`dec_version: "0.2"`, `dec-trust/0.2`);
 accepts v0.1 certificates and v0.1 trust bundles. Accompanies paper v0.2.
 Migration notes for v0.1 artifacts: `MIGRATION.md`.
 
+### 2026-10-14 — control-plane mechanics (revision of 2026-10-11 within v0.2; software stays 0.2.0)
+
+Every new field is optional; every certificate valid before the revision
+verifies unchanged (the legacy v0.1 fixture and the Wave 2 shapes are still
+tested). Specification: `spec/01` *Changes within v0.2, revision of
+2026-10-11*, `spec/02` gates 2f–2k; paper §3, §4.5, §4.6, §5, §6.1, §6.4, §7.
+One commit per unit, in this order; each can be reverted alone.
+
+- **D11 — declared degradation.** Run manifest `outcome`, `termination`
+  (`completed | failed | cancelled | expired`), `terminated_at`, per-step
+  `via` (`primary | on_fail`). Verifier conformance reading per binding B9:
+  a `via: on_fail` entry is convergent iff the preceding step declares that
+  edge (`on_fail.to`, or the `{to}` form of `bound.on_exceed` /
+  `attempts.on_exceed`); a run ending in the outcome a step's declared
+  `on_fail` names took that edge (downstream steps not absent); re-entry off
+  every declared path from a `latch: true` target is divergent; an outcome
+  outside the declared (or default five) outcomes is divergent; `termination`
+  cancelled/expired leaves unrun steps not absent; without a manifest the
+  latch and outcome rules have nothing to read and are not reported as
+  passed. The realized line uses the paper's notation (`->s6`, `s6×2`).
+  Authority closure takes `outcome`, `termination`, `terminated_at`, `via`
+  (per step, or per occurrence of a repeated step) and refuses an outcome the
+  flow does not declare (`outcome-undeclared`). Example
+  `examples/flow-bound/variants/s5-degraded/`; reading negative
+  `negative/latched-reentry/` (exit 2 under `--require-convergent`).
+- **H4 — completion evidence and attempts.** Artifact `kind: completion`
+  (`status: completed | failed | unknown | reconciled`, `outputs`,
+  `external_ref_commitment?`), `subject.idempotency_key_commitment` and
+  `subject.attempt_id` (present iff each other), manifest
+  `steps[].completion: {status: none, reason}`. Chain members are every
+  `*.dec.json` but `run.dec.json`, sorted by position; the chain walk and
+  `head` cross kinds; `manifest.steps[]` lists step certificates only.
+  Verifier 1d(d): completion with the same key/attempt or `completion: none`
+  (else note `completion-missing`); attempt n > 1 needs attempt n−1's
+  completion `failed | reconciled` (B17) else finding
+  `retry-without-reconciliation`; the reading collapses attempts into one
+  declared step and reads a count above `attempts.max` against `on_exceed`.
+  Authority gate 2i (`complete_step`; refusals
+  `retry-without-reconciliation`, `attempts-exceeded`,
+  `completion-unmatched`; closure refuses `completion-missing` unless
+  `completion_none={step_id: reason}`). Example `variants/s6-reconciled/`;
+  negative `negative/retry-without-reconciliation/`.
+- **D13 — hosted methods.** `method.kind: artifact | hosted` (default
+  `artifact`); evidence type `configuration_record` with `replay: none`;
+  hosted is never ND0 (schema). The verifier never replays a hosted method
+  and validates the disclosed configuration record's digest; authority gate
+  2j (ND1 hosted only for a record entered with profile `hosted`;
+  `hosted-method`). Example `examples/hosted/`; the record
+  `examples/methods/dispute-classifier-1.2.0.json` (the companion flow's
+  `quote-dispute` s3, sha256 `24db113d…`).
+- **D14 — gate authority.** No verifier rule (it is the companion validator's
+  R14, binding B12); the reading notes a `block` reached by an edge from a
+  step not declared ND0/ND1 as a divergence reason (`gate-authority: …`).
+- **H5 — claims manifest.** `claims[]` on step certificates and attestations
+  (`{kind: value | citation, ref: {step_id, path?}, commitment, rendered?}`).
+  Verifier step 1c: `claim-unreferenced`, `claim-order`,
+  `claim-commitment-mismatch`; a path-level claim is checked against the
+  disclosed field's commitment `sha256(field salt ‖ JCS(field))` — the
+  outputs disclosure file's optional `fields: {<pointer>: <salt>}` — and is
+  UNCHECKED without it. Authority gate 2k copies claims verbatim. The
+  flow-bound s5 carries the paper's manifest; negative
+  `negative/claim-commitment-mismatch/`. D16 (erasure) needs no code: a
+  deleted disclosure file leaves the chain verifiable with the field
+  unchecked (tested).
+- **H1 — authorization evidence.** Artifact `kind: authorization` = the
+  policy-decision record (`decision_id`, `decision: allow | deny`,
+  `reason?`, `policy_version`, `as_of`, `limits?` as an opaque sha256,
+  `expiry?`, `approval_ref?`; `intended_inputs`), signed by a
+  `policy_authorities[]` key (new `dec-trust/0.2` class) and chained before
+  the effect step's certificate. Verifier 1d(a): `effect-without-authorization`
+  (no preceding `allow` with the same key/attempt/intended inputs — a `deny`
+  followed by a certificate is this finding), `authorization-expired`,
+  `authorization-stale` (B16 with the declaration's `max_decision_age_s`,
+  UNCHECKED without). A single `--pubkey` resolves `keys[]` only. Authority:
+  `init_policy_authority` (a second key in the same process; CLI
+  `init-policy-authority`), `authorize_step`, gate 2f. Nothing records how
+  a decision is made. Negative `negative/effect-without-authorization/`.
+- **H2 — human approval.** Attestation type `human_approval` (signed by an
+  `approvers[]` key — new `dec-trust/0.2` class — committing to the intended
+  action, with a validity window; not a chain member; supplied as
+  `approvals/<digest hex>.json` beside the chain or via `--approvals`).
+  Verifier 1d(b): `sod-violation` (B11; also for an approval that is not
+  supplied, not a human_approval, digest-mismatched or unverifiable),
+  `approval-payload-mismatch` (B15), `authorization-expired` (window);
+  UNCHECKED without an approvals directory; the `method_correctness`
+  inequality is UNCHECKED. Authority gate 2g (`authorize_step(...,
+  approval=)`), `register_approver` (CLI `register-approver`),
+  `MemoryKeyProvider`, `sign_approval`. Example `variants/s6-approval/`;
+  negatives `negative/sod-violation/`, `negative/approval-payload-mismatch/`.
+- **H3 — task grants and cancellation.** `subject.task_grant_commitment` on
+  step certificates and evidence, `children[]` on a spawning certificate and
+  on the manifest. Verifier 1d(c): B13 agreement across the run (a differing
+  or missing value is `flow-binding-mismatch` with reason `grant`); manifest
+  `children[]` must aggregate the certificates'; with `--runs-dir` and the
+  declaration's `cancel_propagation_s`, a cancelled parent's children must be
+  `cancelled | completed` within the window of the parent's `terminated_at`
+  (else its `issued_at`), else `cancellation-not-propagated` and a divergent
+  reading; UNCHECKED otherwise. Scope containment is not verified. Authority
+  gate 2h (reason `grant`; `children` aggregated). Example
+  `cancelled/{parent,child}/`; negative
+  `negative/cancellation-not-propagated/{parent,child}/`.
+- **Running example v2.1.0.** `examples/flow-bound/flows/quote-issue.flow.yaml`
+  and the test fixture are canon §7.1 (sha256 `bcbf4315…`); the generator
+  pins 2.1.0 and refuses another digest. Vendored
+  `docs/diagrams/schemas/*.json` and `tools/vendor/validate_diagram.py` from
+  `azimuth-ink/polydiagram@ce3598f`; typeset mirror header re-pinned. The
+  whole signed set regenerated in one pass with three ephemeral keys
+  (`examples/trust-bundle.json` carries `keys[]`, `policy_authorities[]`,
+  `approvers[]` and is the verifier's default key material).
+- **Verifier output.** Findings are `FINDING` lines beside the verdicts; the
+  verdict set is unchanged; `RUN VERDICT: NOT CLEAN — evidence verified …`
+  with exit **3** when findings exist and the evidence is intact (exit 1 =
+  evidence failure, listing the findings too; exit 2 = `--require-convergent`
+  unmet). New inputs `--approvals DIR`, `--runs-dir DIR`; `--disclosure`
+  files may carry `fields`. Summary lines `claims (step 1c): …`, `effect
+  evidence (step 1d): …`, `grants and children (step 1d(c)): …`.
+- **Architecture documents.** Topology nodes `policy` and `approvers` with
+  their edges; issuance interaction messages `authorize_step`,
+  `sign_decision_record`, `decision_record`, `complete_step`,
+  `completion_evidence` (22 messages); verification interaction messages
+  `reference_integrity`, `load_approvals`, `load_children`,
+  `effect_evidence` (17 messages); `docs/architecture.md` tables mirror them.
+- **Skipped here:** D15 and DG13 (polydiagram/flowtrace; the three
+  `dec.*` span attributes are documentation on this side), D16 (no code).
+
 ### Added — certificate format v0.2 (`spec/01-certificate-format.md`, `spec/schemas/dec.schema.json`)
 - `dec_version` is an enum `["0.1", "0.2"]` in one schema; a `"0.1"` document may not carry any of the v0.2 fields (schema `if/then`), so "a v0.1 certificate carries no flow binding" is enforced, not assumed.
 - Step certificate `subject.flow {id, version, step}` (optional): the declared `flow.spec` step the certificate is bound to (binding B4); `subject.trace_id` (optional, `^[0-9a-f]{32}$`): the W3C Trace Context trace id of the run's trigger span (binding B3; `run_id` defaults to it).

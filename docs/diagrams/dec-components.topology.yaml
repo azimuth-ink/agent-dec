@@ -4,8 +4,13 @@
 # pinned commit and sha256s in SOURCE). Validated in CI by
 # tools/check_topology.py with the vendored validator (rules DG1-DG11).
 # v0.2 adds the `flows` node (the flow registry) and its two edges; the
-# issuance and verification interactions are the sibling *.interaction.yaml
-# documents, bound to these node ids.
+# revision of 2026-10-11 adds two further signers beside the authority's own
+# key — `policy` (the policy authority, whose signed policy-decision records
+# the authority chains before an effect step's certificate) and `approvers`
+# (people whose human_approval attestations a decision record may cite by
+# digest) — published in the trust bundle as policy_authorities[] and
+# approvers[]. The issuance and verification interactions are the sibling
+# *.interaction.yaml documents, bound to these node ids.
 apiVersion: diagram.spec/v0.2
 kind: Topology
 metadata:
@@ -22,6 +27,8 @@ nodes:
   - { id: store,     component: dec.certificate-store,  label: "Certificate store",  group: operator,  position: { x: 460, y: 120 } }
   - { id: bundle,    component: dec.trust-bundle,       label: "Trust bundle",       group: published, position: { x: 460, y: 240 } }
   - { id: verifier,  component: dec.verifier,           label: "Verifier (offline)", group: relying,   position: { x: 690, y: 180 } }
+  - { id: policy,    component: dec.policy-authority,   label: "Policy authority",   group: operator,  position: { x: 0,   y: 240 } }
+  - { id: approvers, component: dec.approver,           label: "Approvers",          group: people,    position: { x: 0,   y: 0 } }
 edges:
   - { id: e1, from: runtime,   to: authority, label: "step boundary" }
   - { id: e2, from: authority, to: registry,  label: "policy lookup" }
@@ -32,3 +39,8 @@ edges:
   - { id: e7, from: bundle,    to: verifier,  label: "key resolution" }
   - { id: e8, from: authority, to: flows,     label: "flow lookup" }
   - { id: e9, from: flows,     to: verifier,  label: "flow resolution" }
+  - { id: e10, from: authority, to: policy,    label: "decision record to sign" }
+  - { id: e11, from: policy,    to: authority, label: "signed policy-decision record" }
+  - { id: e12, from: approvers, to: authority, label: "human approval (input to a decision)" }
+  - { id: e13, from: policy,    to: bundle,    label: "publish key (policy_authorities[])" }
+  - { id: e14, from: approvers, to: bundle,    label: "publish key (approvers[])" }

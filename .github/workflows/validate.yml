@@ -13,7 +13,7 @@ jobs:
         with: { python-version: "${{ matrix.python-version }}" }
       - run: pip install -r requirements-dev.txt
 
-      - name: Unit and rule tests (pytest — schema, RFC 8785, step 1b, conformance reading, authority gate, byte-flip, packaging)
+      - name: Unit and rule tests (pytest — schema, RFC 8785, steps 1b/1c/1d, conformance reading, authority gates 2b–2k, the regenerated example set, byte-flip, packaging)
         run: python3 -m pytest -q
 
       - name: Verify the canonical signed example (cargo-load-margin, no flow binding)
@@ -43,6 +43,87 @@ jobs:
           grep -q 'FAILED    flow-binding-mismatch  step-s4.flow-step-s3.dec.json: (step-id)' neg.out
           grep -q '^RUN VERDICT: FAILED (1 finding(s); weakest step verdict: flow-binding-mismatch)' neg.out
 
+      - name: Hosted method example (D13) — ND1 hosted, configuration record digest validated, never replayed
+        run: |
+          python3 tools/verify_dec.py --dir examples/hosted | tee hosted.out
+          grep -q 'kind=hosted (configuration record digest validated; no replay)' hosted.out
+          grep -q '^RUN VERDICT: verified' hosted.out
+
+      - name: Flow-bound run carries the s6 effect-step triple, the s5 claims manifest and one task grant (H1, H4, H5, H3) — clean
+        run: |
+          grep -q 'claims (step 1c): 2 claim(s) on 1 certificate(s): 2 checked, 0 UNCHECKED' fb-reg.out
+          grep -q '(a) authorization checked on 1 effect step(s); freshness (B16) checked against max_decision_age_s 300' fb-reg.out
+          grep -q '(d) completion/attempts checked on 1 effect step(s)' fb-reg.out
+          grep -q '(c) grant agreement (B13) checked on 7 member(s)' fb-reg.out
+          grep -q 'manifest: outcome: allow  termination: completed' fb-reg.out
+          ! grep -q 'FINDING' fb-reg.out
+
+      - name: Variants (D11 s5-degraded, H4 s6-reconciled, H2 s6-approval) verify with and without the registry; convergent by declaration
+        run: |
+          for v in s5-degraded s6-reconciled s6-approval; do
+            python3 tools/verify_dec.py --dir examples/flow-bound/variants/$v | tee var-$v-noreg.out
+            grep -q 'registry half FB4 UNCHECKED' var-$v-noreg.out
+            grep -q '^RUN VERDICT: verified' var-$v-noreg.out
+            python3 tools/verify_dec.py --dir examples/flow-bound/variants/$v --flow-registry examples/flow-bound/flows --require-convergent | tee var-$v.out
+            grep -q '^RUN VERDICT: verified' var-$v.out
+            grep -q 'reading:  convergent' var-$v.out
+            ! grep -q 'FINDING' var-$v.out
+          done
+          grep -q 'realized: s1 s2 s3 s4 s5 ->s6' var-s5-degraded.out
+          grep -q 'degraded: s5 -> s6 (on_fail, latched)' var-s5-degraded.out
+          grep -q 'status=reconciled' var-s6-reconciled.out
+          grep -q '(b) approval checked on 1 decision(s)' var-s6-approval.out
+
+      - name: Cancelled parent/child pair (H3) — with --runs-dir the child is checked (B14), without it UNCHECKED; the child verifies alone
+        run: |
+          python3 tools/verify_dec.py --dir examples/flow-bound/cancelled/parent --flow-registry examples/flow-bound/flows --runs-dir examples/flow-bound/cancelled --require-convergent | tee parent.out
+          grep -q 'checked against cancel_propagation_s 30 (B14)' parent.out
+          grep -q 'reading:  convergent' parent.out
+          python3 tools/verify_dec.py --dir examples/flow-bound/cancelled/parent --flow-registry examples/flow-bound/flows | tee parent-noruns.out
+          grep -q 'cancellation propagation (B14) UNCHECKED (no --runs-dir)' parent-noruns.out
+          python3 tools/verify_dec.py --dir examples/flow-bound/cancelled/child | tee child.out
+          grep -q '^RUN VERDICT: verified' child.out
+
+      - name: Negative set (H5, H1, H2, H4, H3) — each fails with exactly its named finding and nothing else (exit 3, evidence verified)
+        run: |
+          check() {  # <finding> <where> [extra verifier args]
+            set +e
+            python3 tools/verify_dec.py --dir "examples/flow-bound/negative/$1${3:+/parent}" --flow-registry examples/flow-bound/flows ${3:-} | tee "neg-$1.out"
+            rc=$?
+            set -e
+            test "$rc" -eq 3
+            test "$(grep -c '  FINDING ' "neg-$1.out")" -eq 1
+            test "$(grep -c '  FAILED ' "neg-$1.out")" -eq 0
+            grep -q "  FINDING   $1 .*$2: " "neg-$1.out"
+            grep -q "^RUN VERDICT: NOT CLEAN — evidence verified .*; 1 finding(s) from steps 1c/1d: $1\$" "neg-$1.out"
+          }
+          check claim-commitment-mismatch step-s5.dec.json
+          check effect-without-authorization step-s6.dec.json
+          check sod-violation step-s6.dec.json
+          check approval-payload-mismatch step-s6.dec.json
+          check retry-without-reconciliation step-s6.attempt-2.dec.json
+          check cancellation-not-propagated run.dec.json "--runs-dir examples/flow-bound/negative/cancellation-not-propagated"
+
+      - name: Reading negative (D11) — latched re-entry is a divergent reading with intact evidence (exit 2 under --require-convergent)
+        run: |
+          set +e
+          python3 tools/verify_dec.py --dir examples/flow-bound/negative/latched-reentry --flow-registry examples/flow-bound/flows --require-convergent | tee reentry.out
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          grep -q '^RUN VERDICT: verified' reentry.out
+          grep -q 'latched re-entry: s5 ran at position 7 after the latched on_fail edge s5 -> s6 was taken' reentry.out
+          ! grep -q 'FINDING' reentry.out
+
+      - name: Generator regenerates the whole set into a scratch directory (three ephemeral keys; the canonical descriptor is its input)
+        run: |
+          mkdir -p /tmp/gen/examples/flow-bound/flows
+          cp examples/flow-bound/flows/quote-issue.flow.yaml /tmp/gen/examples/flow-bound/flows/
+          python3 tools/make_example.py --out /tmp/gen/examples
+          python3 tools/verify_dec.py --dir /tmp/gen/examples/flow-bound --flow-registry /tmp/gen/examples/flow-bound/flows --methods /tmp/gen/examples/methods --require-convergent
+          cmp examples/methods/limits-check-3.1.0.json /tmp/gen/examples/methods/limits-check-3.1.0.json
+          cmp examples/methods/dispute-classifier-1.2.0.json /tmp/gen/examples/methods/dispute-classifier-1.2.0.json
+
       - name: Legacy v0.1 certificates still verify (with the dec_version warning)
         run: |
           python3 tools/verify_dec.py --dir tests/fixtures/legacy-v0.1 | tee legacy.out
@@ -52,10 +133,11 @@ jobs:
       - name: Authority lifecycle + policy gate (issue → rotate → revoke; flow-bound issuance and the v0.2 refusals)
         run: python3 tools/authority_demo.py
 
-      - name: Governed diagrams — SOURCE drift check, topology + Interaction documents (vendored validator, DG1–DG11)
+      - name: Governed diagrams — SOURCE drift check (polydiagram pin), topology + Interaction documents (vendored validator, DG1–DG13)
         run: python3 tools/check_topology.py
 
-      - name: Canonical descriptor and method artifact are byte-identical to canon
+      - name: Canonical descriptor (quote-issue@2.1.0, canon §7.1) and method artifact are byte-identical to canon
         run: |
           cmp examples/flow-bound/flows/quote-issue.flow.yaml tests/fixtures/quote-issue.canon.yaml
+          echo "bcbf43158c31ab7b5ca5dde55de1fe48c81891eacc05def4f1d188a49beb148b  examples/flow-bound/flows/quote-issue.flow.yaml" | sha256sum -c -
           echo "fad9362bcab1866e2e08bfb0f98c5a199b01b231ad13b855dcee86444e43d6b6  examples/methods/limits-check-3.1.0.json" | sha256sum -c -
