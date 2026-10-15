@@ -245,6 +245,18 @@ Verifier inputs: `--dir`, `--trust-bundle` (needed to resolve
 as `<DIR>/<run_id>/run.dec.json`, or any `run.dec.json` below it),
 `--require-convergent`.
 
+**Span attributes of the effect-step evidence** (paper §4.3, spec/01
+*Telemetry attributes*; the shared attribute table of the companion
+publications): `dec.authz_cert_digest` is the sign-then-digest sha256 of
+the authorization evidence, set on the hosting span before the step
+executes; `dec.completion_cert_digest` the same digest of the completion
+evidence, set after completion; `dec.approval_digest` the digest of the
+`human_approval` the decision cites (`decision.approval_ref`). They join
+`dec.step_cert_digest` and `dec.run_cert_digest`. This repository documents
+and verifies the artifacts those digests name; it emits no telemetry — a
+coverage engine counts, for each effect step, whether the span carries a
+`dec.authz_cert_digest` that verifies.
+
 ## Issuing authority (reference)
 
 `tools/dec_authority.py` is the operator-side reference authority

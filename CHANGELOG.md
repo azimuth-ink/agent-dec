@@ -137,8 +137,11 @@ One commit per unit, in this order; each can be reverted alone.
   `completion_evidence` (22 messages); verification interaction messages
   `reference_integrity`, `load_approvals`, `load_children`,
   `effect_evidence` (17 messages); `docs/architecture.md` tables mirror them.
-- **Skipped here:** D15 and DG13 (polydiagram/flowtrace; the three
-  `dec.*` span attributes are documentation on this side), D16 (no code).
+- **D15 (documentation only).** README and `docs/architecture.md` name the
+  three effect-step span attributes `dec.authz_cert_digest`,
+  `dec.completion_cert_digest`, `dec.approval_digest` (paper §4.3, spec/01);
+  no emitter in this repository.
+- **Skipped here:** DG13 (polydiagram/flowtrace), D16 (no code).
 
 ### Added — certificate format v0.2 (`spec/01-certificate-format.md`, `spec/schemas/dec.schema.json`)
 - `dec_version` is an enum `["0.1", "0.2"]` in one schema; a `"0.1"` document may not carry any of the v0.2 fields (schema `if/then`), so "a v0.1 certificate carries no flow binding" is enforced, not assumed.

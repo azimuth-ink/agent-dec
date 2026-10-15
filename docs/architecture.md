@@ -40,7 +40,7 @@ is the realized step DAG.
 | Trust bundle | `bundle` | Published keys with status + validity windows, plus optional `flow_registries[]` (`dec-trust/0.2`) | `AuthorityStore.trust_bundle()` |
 | Verifier | `verifier` | Offline: structural, flow binding (1b), reference integrity (1c), effect evidence (1d), signatures, disclosure, ND0 replay; optional conformance reading, printed apart from the evidence verdict | `tools/verify_dec.py` |
 | Policy authority (revision 2026-10-11) | `policy` | Signs the policy-decision record the authority chains before an effect step's certificate (`kind: authorization`); its key is published as `policy_authorities[]`. In the reference a second key held by the same process; in a separated deployment the authority forwards the assembled record for signature | `AuthorityStore.init_policy_authority()`, `Authority.authorize_step()` |
-| Approvers (revision 2026-10-11) | `approvers` | People who sign `human_approval` attestations with their own keys, published as `approvers[]`; an approval is an input a decision may cite by digest, never an authorization | `AuthorityStore.register_approver()`, `sign_approval()` |
+| Approvers (revision 2026-10-11) | `approvers` | People who sign `human_approval` attestations with their own keys, published as `approvers[]`; an approval is an input a decision may cite by digest (`decision.approval_ref`; `dec.approval_digest` on the hosting span), never an authorization | `AuthorityStore.register_approver()`, `sign_approval()` |
 | Transparency log | — | Future hardening rung; integration point is `run.transparency_log` | out of scope v0.1/v0.2 |
 
 The `flows` node is new in the v0.2 topology; the authority reads it on the
