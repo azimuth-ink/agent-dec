@@ -7,7 +7,7 @@
 # the bytes after that header (i.e. of the upstream file exactly).
 # To refresh: copy the three files from the pinned commit, update the commit
 # line and the three sha256 values together.
-commit: azimuth-ink/polydiagram@ce3598f
+commit: azimuth-ink/polydiagram@e768f1c
 38131c761b1fac930818937aa77883b2f0c52269fd076b29a4f4eb16598831d0  docs/diagrams/schemas/diagram.schema.json  spec/schemas/diagram.schema.json
 315d8aba6ff0407dec521b635fd061f21d3a6962927c4572666adfe2cd23c18e  docs/diagrams/schemas/flow.schema.json  spec/schemas/flow.schema.json
-4ff8bd4c46e3c19940469243c9d6ae517a0bc3cf914270db6c9ca8dcbe143a59  tools/vendor/validate_diagram.py  tools/validate_diagram.py
+c4c7c778b57b1d74c084f70d2dbc61da14334f804f3104249548b85f0f9363d8  tools/vendor/validate_diagram.py  tools/validate_diagram.py

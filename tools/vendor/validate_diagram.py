@@ -1,4 +1,4 @@
-# vendored from azimuth-ink/polydiagram@ce3598f — canonical copy lives there (tools/validate_diagram.py); do not edit here.
+# vendored from azimuth-ink/polydiagram@e768f1c — canonical copy lives there (tools/validate_diagram.py); do not edit here.
 # docs/diagrams/SOURCE records the sha256 of everything below this two-line header; tools/check_topology.py verifies it.
 #!/usr/bin/env python3
 """Polydiagram — diagram validator (Topology / Layer / View / Interaction).
@@ -251,14 +251,17 @@ def _flow_steps(doc):
 
 
 def _on_fail_targets(steps):
-    """Step ids that are the `to` target of at least one declared on_fail
-    edge of the flow (DG13). Only on_fail edges: spec/02 names the declared
-    degradation edge, not a loop's or an effect step's on_exceed."""
+    """Step ids that are the `to` target of at least one declared
+    degradation edge of the flow (DG13): a per-step on_fail, or the
+    object form of a loop's bound.on_exceed or an effect step's
+    attempts.on_exceed (erratum 2026-10-25, DECISION-S1; spec/02)."""
     out = set()
     for s in steps:
-        of = s.get("on_fail")
-        if isinstance(of, dict) and isinstance(of.get("to"), str):
-            out.add(of["to"])
+        for holder, key in ((s, "on_fail"), (s.get("bound"), "on_exceed"), (s.get("attempts"), "on_exceed")):
+            if isinstance(holder, dict):
+                edge = holder.get(key)
+                if isinstance(edge, dict) and isinstance(edge.get("to"), str):
+                    out.add(edge["to"])
     return out
 
 

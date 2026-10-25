@@ -11,6 +11,11 @@ story.
 
 ## [0.2.0] — 2026-10-10
 
+### 2026-10-25 — erratum (within 0.2.0)
+
+- Paper and specs: eight sentence-level clarifications from the Wave 3 implementation notes (B9 reworded to name every declared degradation edge; `manifest.outcome` syntax; approvals location; child run certificates verify before B14 reads them; gate 2g checks the approval window; configuration-record keys). No schema, verifier or authority change.
+- Vendored polydiagram validator refreshed from the S1 commit (`on_exceed {to}` targets count as DG13 targets); `docs/diagrams/SOURCE` updated. Schemas unchanged.
+
 Implements DEC specification v0.2 (`dec_version: "0.2"`, `dec-trust/0.2`);
 accepts v0.1 certificates and v0.1 trust bundles. Accompanies paper v0.2.
 Migration notes for v0.1 artifacts: `MIGRATION.md`.
@@ -120,7 +125,7 @@ One commit per unit, in this order; each can be reverted alone.
   and the test fixture are canon §7.1 (sha256 `bcbf4315…`); the generator
   pins 2.1.0 and refuses another digest. Vendored
   `docs/diagrams/schemas/*.json` and `tools/vendor/validate_diagram.py` from
-  `azimuth-ink/polydiagram@ce3598f`; typeset mirror header re-pinned. The
+  `azimuth-ink/polydiagram@e768f1c`; typeset mirror header re-pinned. The
   whole signed set regenerated in one pass with three ephemeral keys
   (`examples/trust-bundle.json` carries `keys[]`, `policy_authorities[]`,
   `approvers[]` and is the verifier's default key material).

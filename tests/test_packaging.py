@@ -9,7 +9,7 @@ from conftest import REPO, EXAMPLES, FLOWS, CANON
 
 VERSION = "0.2.0"
 RELEASE_DATE = "2026-10-10"
-POLYDIAGRAM_COMMIT = "azimuth-ink/polydiagram@ce3598f"
+POLYDIAGRAM_COMMIT = "azimuth-ink/polydiagram@e768f1c"
 CANON_SHA256 = "bcbf43158c31ab7b5ca5dde55de1fe48c81891eacc05def4f1d188a49beb148b"
 LIMITS_CHECK_SHA256 = "fad9362bcab1866e2e08bfb0f98c5a199b01b231ad13b855dcee86444e43d6b6"
 

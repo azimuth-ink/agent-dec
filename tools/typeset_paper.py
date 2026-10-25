@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mirrored from azimuth-ink/polydiagram@ce3598f — canonical copy lives there
+# mirrored from azimuth-ink/polydiagram@e768f1c — canonical copy lives there
 """Typeset a preprint markdown file to a Zenodo-ready PDF (markdown -> HTML -> WeasyPrint).
 
 Usage: python3 tools/typeset_paper.py paper/<paper>.md <output>.pdf
