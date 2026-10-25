@@ -78,8 +78,8 @@ touching the others:
   digest is in its successor's `prev`, and the last one's is `head`)
   without appearing as manifest steps. A `human_approval` attestation is
   **not** a chain member: it is referenced by digest (`approval_ref`) from
-  authorization evidence and supplied to the verifier beside the chain, as
-  a disclosure is.
+  authorization evidence and supplied to the verifier beside the chain
+  (`approvals/<sha256 hex>.json` or `--approvals`), as a disclosure is.
 
 ## Subject block (v0.2)
 
@@ -119,10 +119,10 @@ canonical class field; no `nd_class` mirror is added.
 
 | Field | Unit | Required | Form | Meaning |
 |---|---|---|---|---|
-| `manifest.outcome` | degradation | optional | name | the run's declared terminal outcome; when the run is flow-bound it MUST be one of the flow's declared `outcomes` (default set `allow, block, clarify, review, error`) — binding B9 |
+| `manifest.outcome` | degradation | optional | name matching `^[a-z][a-z0-9_-]*$` | the run's declared terminal outcome; when the run is flow-bound it MUST be one of the flow's declared-or-default `outcomes` (default `allow, block, clarify, review, error`) — binding B9 |
 | `manifest.termination` | degradation | optional | `completed \| failed \| cancelled \| expired` | how the run ended, as a lifecycle state distinct from `outcome`; a run can be `cancelled` while `allow`ed and can complete in `block` |
 | `manifest.terminated_at` | degradation | optional | RFC 3339 instant | the instant at which the run's `termination` state was reached; written at closure by the authority alongside `termination`. When absent, the run certificate's `issued_at` stands in — in particular as the parent's cancellation instant for binding B14 |
-| `manifest.steps[].via` | degradation | optional | `primary \| on_fail` | the edge by which this step was reached: the declared `next` path, or a declared `on_fail` edge of the preceding step; absent means `primary` |
+| `manifest.steps[].via` | degradation | optional | `primary \| on_fail` | the edge by which this step was reached: the declared `next` path, or a declared degradation edge of the preceding step; absent means `primary` |
 | `manifest.steps[].completion` | completion | optional | `{status: "none", reason}` | on an effect step's entry: the authority closed the run without completion evidence for this step and says why (binding B10's explicit alternative); never used when completion evidence exists |
 | `manifest.children[]` | grants | optional | `[{run_id, task_grant_commitment}]` | every child run spawned by a step of this run, aggregated from the spawning step certificates' `children[]` |
 
@@ -350,7 +350,7 @@ system's answer to a query by the same idempotency key).
 |---|---|---|
 | `subject` | yes | as for the authorization evidence; `idempotency_key_commitment` and `attempt_id` equal the step certificate's (B10) |
 | `status` | yes | `completed \| failed \| unknown \| reconciled`. `unknown`: the result was ambiguous (timeout, lost response) — a timeout is not evidence that a write failed. `reconciled`: the result the external system reported when queried afterwards for the same key |
-| `outputs` | yes | commitment to what the step (or, for `reconciled`, the external query) reported |
+| `outputs` | yes | commitment to what the step (or, for `reconciled`, the external query) reported; not opened by the verifier |
 | `external_ref_commitment` | optional | commitment to the reference the external system returned (message id, transaction id) |
 
 **Binding B10 (effect ↔ evidence).** An effect step's certificate is
@@ -382,11 +382,11 @@ parts:
 | (a) authorization | a `kind: authorization` member precedes the certificate with `decision: allow`, equal `idempotency_key_commitment` and `attempt_id`, `intended_inputs.commitment == inputs.commitment`, signed by a `policy_authorities[]` key; a `deny` followed by a certificate, or an `allow` for different intended inputs, is the same finding | `effect-without-authorization` |
 | (a) authorization | `decision.expiry`, when present, is not before the certificate's `issued_at` | `authorization-expired` |
 | (a) authorization | with the declaration: `decision.as_of ≥ issued_at − max_decision_age_s` (B16); without it: *unchecked* | `authorization-stale` |
-| (b) approval | with `approval_ref`: the attestation is supplied, its digest matches, it verifies against an `approvers[]` key whose `key_id` ≠ the step certificate's issuer `key_id` and ≠ any `method_correctness` attester for the method (B11) | `sod-violation` |
+| (b) approval | with `approval_ref`: the attestation is supplied and its digest matches (no approvals input: *unchecked*), it verifies against an `approvers[]` key whose `key_id` ≠ the step certificate's issuer `key_id` and ≠ any `method_correctness` attester for the method (B11) | `sod-violation` |
 | (b) approval | `intended_action.commitment == inputs.commitment` (B15) | `approval-payload-mismatch` |
 | (b) approval | the step's `issued_at` lies within `validity` | `authorization-expired` |
-| (c) grants | one `task_grant_commitment` across every step certificate and authorization evidence of the run (B13); a differing value is reported on the existing verdict `flow-binding-mismatch` with reason `grant` — the run-binding consistency of FB3 extended to the grant | (reason on an existing verdict) |
-| (c) children | parent `termination: cancelled` with `children[]`: each child from `--runs-dir` has `termination ∈ {cancelled, completed}` and `issued_at ≤ T + cancel_propagation_s`, where *T* is the parent manifest's `terminated_at`, or the parent run certificate's `issued_at` when absent (B14); without the directory or the declaration: *unchecked* | `cancellation-not-propagated` |
+| (c) grants | one `task_grant_commitment` across every step certificate and authorization evidence of the run (B13); a differing or (in a granted run) missing value is reported on the existing verdict `flow-binding-mismatch` with reason `grant` — the run-binding consistency of FB3 extended to the grant | (reason on an existing verdict) |
+| (c) children | parent `termination: cancelled` with `children[]`: each child from `--runs-dir` verifies and has `termination ∈ {cancelled, completed}` and `issued_at ≤ T + cancel_propagation_s`, where *T* is the parent manifest's `terminated_at`, or the parent run certificate's `issued_at` when absent (B14); without the directory or the declaration: *unchecked* | `cancellation-not-propagated` |
 | (d) completion | a `kind: completion` member follows the certificate with equal key and attempt, or the manifest entry carries `completion: {status: none, reason}` (B10); a certificate with neither is the informational note `completion-missing` (the run was closed without saying why), and becomes the finding in the next row when a later attempt exists | note `completion-missing` |
 | (d) attempts | `attempt_id > 1` ⇒ the previous attempt's completion exists with `status ∈ {failed, reconciled}` (B17) | `retry-without-reconciliation` |
 
@@ -404,11 +404,12 @@ payload.
 as before. For `hosted`:
 
 - `method.digest` is the sha256 of the method's **configuration record** —
-  a JCS-canonical document `{provider, model_id, version, template_digest}`
+  a JCS-canonical document `{provider, model, version, template_digest}`
   — not of an executable;
 - the step's `class` is `ND1` (a set-bounded output) and never `ND0`; ND2
   remains the class for hosted generation;
-- `evidence.type` is `configuration_record` with `detail.replay: "none"`;
+- `evidence.type` is `configuration_record` (accepted on ND1–ND3) with
+  `detail.replay: "none"`;
 - the verifier validates the configuration record's digest when the record
   is disclosed and **never attempts replay** for a `hosted` method; the
   per-step verdict is `verified-attested`.
@@ -471,17 +472,20 @@ asynchronous completion are under-specified in this reading (paper §8).
 
 Applied after the rules above, each as an independent unit:
 
-- **Declared degradation (binding B9).** An entry with `via: on_fail` is
-  convergent iff the declared flow at the recorded `flow.version` has an
-  `on_fail` edge from the preceding entry's step to this entry's step; an
-  `outcome` reached by `on_fail` is convergent iff it is the declared
-  target. `manifest.outcome` not in the flow's declared `outcomes` (or the
-  default set) ⇒ divergent. A step whose declared `on_fail` edge carries
-  `latch: true` and that is followed, after the edge was taken, by any
-  entry on the primary path ⇒ divergent (latched re-entry). A `loop` step's
-  `on_exceed` may name a step or an outcome in the same form as `on_fail`
-  and is read the same way (`fail` ≡ `outcome: error`; `flag` ≡ continue
-  with a divergent finding, as before).
+- **Declared degradation (binding B9).** Every `via: on_fail` entry in a
+  run certificate manifest follows a declared degradation edge of the flow
+  at the recorded `flow.version` — a per-step `on_fail`, or the
+  `{to | outcome}` form of `bound.on_exceed` or `attempts.on_exceed`;
+  `manifest.outcome` is in the flow's declared-or-default `outcomes`. The
+  entry is convergent iff such an edge leads from the preceding entry's
+  step to it; an `outcome` so reached is convergent iff it is the declared
+  target; `manifest.outcome` outside that set ⇒ divergent. A step whose
+  declared `on_fail` edge carries `latch: true` and that is followed, after
+  the edge was taken, by any entry on the primary path ⇒ divergent (latched
+  re-entry). `block` reached by `on_fail` from a step not declared ND0/ND1
+  ⇒ divergent (reason `gate-authority`, B12). The `on_exceed` keywords keep
+  their earlier readings (`fail`: failed run; `flag`: divergent
+  `loop-exceeded`); neither is read against `manifest.outcome`.
 - **Termination.** `termination ∈ {cancelled, expired}` with the
   termination recorded is convergent as far as the path goes: the steps
   that ran are read against the declaration as above, and the steps that

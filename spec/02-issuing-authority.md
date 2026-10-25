@@ -137,9 +137,11 @@ Before signing, the authority MUST:
      (`effect-without-authorization`) by the verifier, not prevented.
    - **2g. Approvals (revision 2026-10-11).** Before chaining authorization
      evidence that carries `approval_ref`, resolve the referenced
-     `human_approval` attestation, verify it against an `approvers[]` key,
-     and refuse to chain the record — reason `sod-violation` or
-     `approval-payload-mismatch` — when the approver key id equals the key
+     `human_approval` attestation, verify it against an `approvers[]` key
+     and its validity window at the time of the decision (else reason
+     `authorization-expired`), and refuse to chain the record — reason
+     `sod-violation` or `approval-payload-mismatch` — when the approver key
+     id equals the key
      that will issue the step certificate or any `method_correctness`
      attester for the method (B11), or when the approval's
      `intended_action.commitment` differs from the requested
