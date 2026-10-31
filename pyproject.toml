@@ -65,6 +65,7 @@ packages = ["src/agent_dec"]
 "tools/make_example.py" = "agent_dec/make_example.py"
 "tools/authority_demo.py" = "agent_dec/authority_demo.py"
 "tools/runtime.py" = "agent_dec/runtime.py"
+"tools/flow_runner.py" = "agent_dec/flow_runner.py"
 "spec/schemas/dec.schema.json" = "agent_dec/schemas/dec.schema.json"
 
 [tool.hatch.build.targets.sdist]
