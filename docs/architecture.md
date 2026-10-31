@@ -31,7 +31,7 @@ is the realized step DAG.
 
 | Component | Topology node | Role | Reference code |
 |---|---|---|---|
-| Agent runtime | `runtime` | Executes the hybrid step DAG; calls the authority at step boundaries, passing the flow identity and trace id when the run executes a declared flow | (adapter contract, spec/01 §Adapters) |
+| Agent runtime | `runtime` | Executes the hybrid step DAG; calls the authority at step boundaries, passing the flow identity and trace id when the run executes a declared flow | adapter contract, spec/01 §Adapters; as of 0.3.0-dev the runtime adapter `tools/runtime.py` (`Recorder`), the declared-flow runner `tools/flow_runner.py` (`FlowRunner`) and the LangGraph binding `tools/adapters/langgraph_binding.py` — see [`runtime-adapter.md`](runtime-adapter.md) and [`adr/`](adr/) |
 | Issuing authority | `authority` | Policy gate + signing; computes chain fields; owns run chain state; enforces the flow binding (spec/02 gate 2b–2e) | `tools/dec_authority.py` (`Authority`) |
 | Key provider | `keys` | Custody abstraction: dev = files, production = KMS/HSM | `KeyProvider` / `FileKeyProvider` |
 | Method registry | `registry` | Digest → runtime-profile map; registering = the review event | JSON, Git-authoritative |

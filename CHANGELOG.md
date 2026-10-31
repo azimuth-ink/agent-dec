@@ -9,6 +9,55 @@ story.
 
 ## [Unreleased]
 
+### 0.3.0-dev: runtime adapter (S4, 2026-10-31)
+
+Specification unchanged (`dec_version` stays `"0.2"`, `dec-trust/0.2`);
+the signed example set of paper §7 is byte-identical to 0.2.0. One commit
+per unit, each revertible alone; decisions in `docs/adr/0001` … `0005`;
+the API and file layout in `docs/runtime-adapter.md`.
+
+- **R1 — `agent_dec.runtime` (`tools/runtime.py`).** `Recorder(authority,
+  out_dir, *, flow, trace_id, task_grant, clock, environment)` with
+  `step` (execute a callable, commit inputs/outputs with the
+  `salted-jcs-sha256` scheme, write the disclosure files and the member
+  file in the generator's layout, issue through the gate), `authorize`
+  (the policy-decision record from a caller-supplied policy callable),
+  `effect` (authorization → step → completion per attempt; `StepFailed`
+  → `failed`, `Timeout`/`TimeoutError` → `unknown` with optional
+  `reconcile(key)` before any retry; retries under one key up to
+  `attempts_max`), `close` (the run certificate with `outcome`,
+  `termination`, `terminated_at`, `via`, `completion_none`; the trust
+  bundle beside it). Claims manifests pass through verbatim, or take
+  their commitments from the chain. A `PolicyError` is surfaced and kept
+  in `Recorder.refusals`; the one runtime rule: a denied effect step's
+  callable is not executed. Non-JSON payloads are an `AdapterError`.
+  `dump`, `step_stem`, `unique` and the per-field disclosure moved here
+  from `make_example.py`, which imports them back (output unchanged).
+- **R2 — `agent_dec.flow_runner` (`tools/flow_runner.py`).**
+  `FlowRunner(descriptor, steps, recorder_factory).run(trigger_inputs)`:
+  `next`/`choice`/`loop`, `on_fail {to | outcome, latch}`, `bound
+  {max, on_exceed}` in all four forms (a hard cap; `flag` continues),
+  `effect` + `attempts` through `Recorder.effect`, declared outcomes;
+  closes with `via`/`outcome`/`termination`; its own refusals (undeclared
+  edge, repeat off a loop step's cycle, latched re-entry) close the run
+  `failed` with a note. `StepImpl`, `StepResult`, `RunResult`.
+- **R3 — `agent_dec.adapters.langgraph`
+  (`tools/adapters/langgraph_binding.py`).** `certified_node` and
+  `certify_graph` wrap LangGraph nodes as steps (state in = inputs,
+  delta out = outputs; effect nodes through the policy callable;
+  `EffectNotCompleted` on deny/failed/unknown). Optional extra
+  `agent-dec[langgraph]` pinned to `langgraph==0.2.60`; tests skip
+  without it; one CI matrix leg installs it.
+- **R4 — examples and CI.** `examples/runtime/run_quote_issue.py` (and
+  `--degraded`), `examples/runtime/run_langgraph.py`,
+  `tools/run_examples.sh`; `validate.yml` regenerates and verifies them
+  (convergent under `--require-convergent`) and checks that no generated
+  run is committed. The committed-examples schema sweep excludes
+  `examples/runtime/`.
+- **R5 — docs.** `docs/adr/0001-0005`, `docs/runtime-adapter.md`, this
+  entry, the README section. `version` in `pyproject.toml` is not bumped
+  (the author tags); `.zenodo.json` untouched.
+
 ## [0.2.0] — 2026-10-10
 
 ### 2026-10-25 — erratum (within 0.2.0)

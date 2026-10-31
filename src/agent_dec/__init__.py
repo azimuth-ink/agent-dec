@@ -25,6 +25,13 @@ Console entry points:
                       register-approver / trust-bundle / status
   dec-make-example  — mint the signed example runs with a fresh ephemeral key
 
+As of 0.3.0-dev (unreleased) the package also carries the runtime adapter:
+``agent_dec.runtime`` (``Recorder``: step / authorize / effect / close at
+any runtime's step boundaries), ``agent_dec.flow_runner`` (``FlowRunner``,
+a minimal declared-flow runner) and ``agent_dec.adapters.langgraph`` (the
+LangGraph binding; optional extra ``agent-dec[langgraph]``). See
+``docs/runtime-adapter.md`` and ``docs/adr/``.
+
 The canonical module sources live in the repository's ``tools/`` directory and
 are mapped into this package at build time; ``spec/schemas/`` is likewise
 mapped to ``agent_dec/schemas/``. Canonicalization is RFC 8785 via the

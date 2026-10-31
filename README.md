@@ -316,6 +316,61 @@ validated in CI by the companion Polydiagram validator vendored at a pinned
 commit (`docs/diagrams/SOURCE`, checked for drift). The interaction documents
 replace the v0.1 Mermaid sequence diagrams.
 
+## Runtime adapter (0.3.0-dev, session S4)
+
+The claim of paper §3 — *the certificate layer is a wrapper at step
+boundaries, not a new runtime; your agent's deterministic islands are
+already there, start signing them* — is executable as of 0.3.0-dev.
+`agent_dec.runtime` (`tools/runtime.py`) is a runtime-neutral library any
+runtime calls at its step boundaries: `Recorder.step` executes a callable
+and certifies it (commitments, disclosure files, the member file, every
+member through the authority's gate); `Recorder.authorize` obtains the
+policy-decision record from a caller-supplied **policy callable** and
+chains it; `Recorder.effect` is the effect-step triple per attempt
+(authorization → the step → completion, with `unknown` completions,
+reconciliation and retries under one idempotency key); `Recorder.close`
+issues the run certificate. The directory it leaves verifies with
+`dec-verify --dir <out>` unchanged. The adapter records; it does not
+decide: nothing in it describes how a policy decision is made, and it
+adds exactly one rule beyond the gate — a denied effect step's callable
+is not executed (the gate would withhold the certificate; the adapter
+withholds the execution, because a certificate rule cannot reach a side
+effect that already happened). A refusal by the gate is surfaced to the
+caller, never swallowed or downgraded. Keys stay file-grade in this
+release: `KeyProvider` is the seam a KMS-backed authority implements.
+
+Two things sit on top of it. `agent_dec.flow_runner.FlowRunner`
+(`tools/flow_runner.py`) executes a `flow.spec/v0.2` descriptor over
+Python callables — `next`, `choice`/`loop` branches, `on_fail {to |
+outcome, latch}`, loop bounds in all four `on_exceed` forms, effect steps
+with `attempts`, declared outcomes — and closes the run with `outcome`,
+`termination` and the realized `via` map; it is the smallest thing that
+is a real runtime and the reference a hosted runtime is measured
+against, not an agent framework. `agent_dec.adapters.langgraph`
+(`tools/adapters/langgraph_binding.py`; optional extra
+`agent-dec[langgraph]`, pinned) wraps LangGraph nodes as steps: the state
+a node receives is its certified inputs, the delta it returns its
+certified outputs, an effect node goes through the policy callable, and a
+non-JSON state value is a documented error.
+
+```bash
+python3 examples/runtime/run_quote_issue.py              # quote-issue@2.1.0 through the FlowRunner, ephemeral keys
+python3 tools/verify_dec.py --dir examples/runtime/quote-issue --flow-registry examples/flow-bound/flows \
+    --methods examples/methods --require-convergent      # verified-replayed s4, claims checked, s6 triple; convergent
+python3 examples/runtime/run_quote_issue.py --degraded   # s5 fails -> s6 via the latched on_fail edge; convergent by declaration
+pip install langgraph==0.2.60 && python3 examples/runtime/run_langgraph.py   # a three-node certified graph
+tools/run_examples.sh                                    # all of the above, regenerated and verified
+```
+
+The generated runs under `examples/runtime/*/` are regenerated with
+ephemeral keys and are not committed: the committed artifacts are the
+scripts, so the signed example set of paper §7 stays exactly the one
+`tools/make_example.py` produces. The API, the file layout and what the
+adapter guarantees are in [`docs/runtime-adapter.md`](docs/runtime-adapter.md);
+the decisions in [`docs/adr/`](docs/adr/) (ADR-0001 runtime-neutral core,
+0002 the flow runner, 0003 the LangGraph binding, 0004 keys stay
+file-grade, 0005 hosted methods, ND2 steps and the one runtime rule).
+
 ## Repository layout
 
 ```
@@ -327,8 +382,12 @@ examples/            cargo-load-margin run (canonical signed example), trust bun
 examples/hosted/     one hosted ND1 step (configuration_record evidence)
 examples/flow-bound/ quote-issue@2.1.0 run (flow-bound; s5 claims, s6 effect triple), flows/ (the canonical descriptor),
                      variants/ (s5-degraded, s6-reconciled, s6-approval), cancelled/ (parent, child), negative/ (one directory per finding)
-tools/               generator, verifier, authority, authority demo, topology check; vendor/ (polydiagram validator)
-tests/               pytest suite (schema, JCS, steps 1b/1c/1d, conformance, authority gates, the example set, byte-flip, packaging)
+examples/runtime/    run_quote_issue.py, run_langgraph.py — the runtime-adapter examples (output regenerated, never committed)
+tools/               generator, verifier, authority, authority demo, topology check, runtime adapter (runtime.py, flow_runner.py,
+                     adapters/langgraph_binding.py), run_examples.sh; vendor/ (polydiagram validator)
+docs/adr/            architecture decision records of the runtime adapter (ADR-0001 … 0005)
+tests/               pytest suite (schema, JCS, steps 1b/1c/1d, conformance, authority gates, the example set, byte-flip, packaging,
+                     the runtime adapter, FlowRunner, the LangGraph binding, the runtime examples)
 ```
 
 ## Versioning
@@ -356,9 +415,12 @@ negatives); offline verifier (structural across kinds, flow binding,
 reference integrity, effect evidence, chain, signatures, disclosure with
 per-field salts, ND0 bit-replay in a bundled mini det-runtime, the extended
 conformance reading); issuing authority with gates 2b–2k and `dec-trust/0.2`
-with its three key classes. Specified but not shipped (contributions
-invited): transparency-log anchoring, TEE issuance profile, W3C VC envelope,
-agent-framework adapters, the flow-registry countersignature (the bundle
+with its three key classes. As of 0.3.0-dev (unreleased) the
+runtime adapter above: the runtime-neutral `Recorder`, the `FlowRunner`,
+and one agent-framework binding (LangGraph). Specified but not shipped
+(contributions invited): transparency-log anchoring, TEE issuance
+profile, W3C VC envelope, further agent-framework bindings and a hosted
+(KMS-keyed) runtime, the flow-registry countersignature (the bundle
 carries the key slot), pre-execution plan verification, a disclosure
 convention for completion commitments. Limits are stated plainly in paper
 §8 — a DEC certifies *execution*, never method correctness; generative
