@@ -130,6 +130,51 @@ jobs:
           cmp examples/methods/limits-check-3.1.0.json /tmp/gen/examples/methods/limits-check-3.1.0.json
           cmp examples/methods/dispute-classifier-1.2.0.json /tmp/gen/examples/methods/dispute-classifier-1.2.0.json
 
+      - name: Runtime adapter (S4) — the FlowRunner executes quote-issue@2.1.0 with ephemeral keys; the run verifies clean and convergent (s4 replayed, s5 claims checked, s6 effect triple)
+        run: |
+          python3 examples/runtime/run_quote_issue.py | tee rt-quote.out
+          grep -q 'path s1 s2 s3 s4 s5 s6; outcome allow, termination completed' rt-quote.out
+          python3 tools/verify_dec.py --dir examples/runtime/quote-issue --flow-registry examples/flow-bound/flows --methods examples/methods --require-convergent | tee rt-quote-verify.out
+          grep -q 'verified-replayed  s4  class=ND0  method=methods/limits-check@3.1.0  flow=quote-issue@2.1.0/s4' rt-quote-verify.out
+          grep -q 'verified-attested  s5' rt-quote-verify.out
+          grep -q 'claims (step 1c): 2 claim(s) on 1 certificate(s): 2 checked, 0 UNCHECKED' rt-quote-verify.out
+          grep -q '(a) authorization checked on 1 effect step(s); freshness (B16) checked against max_decision_age_s 300' rt-quote-verify.out
+          grep -q '(c) grant agreement (B13) checked on 7 member(s)' rt-quote-verify.out
+          grep -q '^RUN VERDICT: verified' rt-quote-verify.out
+          grep -q 'realized: s1 s2 s3 s4 s5 s6' rt-quote-verify.out
+          grep -q 'reading:  convergent' rt-quote-verify.out
+          ! grep -q 'FINDING' rt-quote-verify.out
+
+      - name: Runtime adapter (S4) — the degraded variant (s5 fails; s6 via the latched on_fail edge) verifies convergent by declaration
+        run: |
+          python3 examples/runtime/run_quote_issue.py --degraded | tee rt-degraded.out
+          grep -q "note: s5 -> s6 (on_fail, latched)" rt-degraded.out
+          python3 tools/verify_dec.py --dir examples/runtime/quote-issue-degraded --flow-registry examples/flow-bound/flows --methods examples/methods --require-convergent | tee rt-degraded-verify.out
+          grep -q '^RUN VERDICT: verified' rt-degraded-verify.out
+          grep -q 'realized: s1 s2 s3 s4 s5 ->s6' rt-degraded-verify.out
+          grep -q 'degraded: s5 -> s6 (on_fail, latched)' rt-degraded-verify.out
+          grep -q 'reading:  convergent' rt-degraded-verify.out
+          ! grep -q 'FINDING' rt-degraded-verify.out
+
+      - name: Runtime adapter (S4) — the three-node LangGraph graph (calc -> generation stub -> effect) verifies (the leg with the extra)
+        if: matrix.langgraph
+        run: |
+          python3 examples/runtime/run_langgraph.py | tee rt-lg.out
+          grep -q 'nodes limits_check -> draft_summary -> notify' rt-lg.out
+          python3 tools/verify_dec.py --dir examples/runtime/langgraph --methods examples/methods | tee rt-lg-verify.out
+          grep -q 'verified-replayed  limits_check  class=ND0' rt-lg-verify.out
+          grep -q 'verified-attested  draft_summary  class=ND2' rt-lg-verify.out
+          grep -q 'verified-replayed  notify  class=ND0' rt-lg-verify.out
+          grep -q '(a) authorization checked on 1 effect step(s)' rt-lg-verify.out
+          grep -q '^RUN VERDICT: verified' rt-lg-verify.out
+          ! grep -q 'FINDING' rt-lg-verify.out
+
+      - name: Runtime adapter (S4) — the generated runs are not committed (the signed example set of paper §7 is unchanged)
+        run: |
+          test -z "$(git status --porcelain -- examples)"
+          git ls-files examples/runtime | grep -q 'run_quote_issue.py'
+          ! git ls-files examples/runtime | grep -q '\.dec\.json$'
+
       - name: Legacy v0.1 certificates still verify (with the dec_version warning)
         run: |
           python3 tools/verify_dec.py --dir tests/fixtures/legacy-v0.1 | tee legacy.out

@@ -71,7 +71,13 @@ def test_additional_properties_false_everywhere():
     walk(SCHEMA)
 
 
-@pytest.mark.parametrize("p", sorted(EXAMPLES.rglob("*.dec.json")) + sorted(EXAMPLES.rglob("approvals/*.json"))
+def committed(paths):
+    """The committed example set only: examples/runtime/*/ holds output the
+    runtime example scripts regenerate with ephemeral keys (git-ignored)."""
+    return sorted(p for p in paths if "runtime" not in p.relative_to(EXAMPLES).parts[:1])
+
+
+@pytest.mark.parametrize("p", committed(EXAMPLES.rglob("*.dec.json")) + committed(EXAMPLES.rglob("approvals/*.json"))
                          + sorted(LEGACY.glob("*.dec.json")),
                          ids=lambda p: str(p.relative_to(REPO)))
 def test_committed_examples_validate(p):
