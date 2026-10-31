@@ -47,7 +47,7 @@ def test_spec_versions_agree():
 
 def test_force_include_covers_every_tool_and_schema():
     pairs = toml_pairs(PYPROJECT)
-    for tool in ("verify_dec", "dec_authority", "make_example", "authority_demo"):
+    for tool in ("verify_dec", "dec_authority", "make_example", "authority_demo", "runtime"):
         assert pairs[f"tools/{tool}.py"] == f"agent_dec/{tool}.py"
     assert pairs["spec/schemas/dec.schema.json"] == "agent_dec/schemas/dec.schema.json"
     assert pairs["dec-verify"] == "agent_dec.verify_dec:main"

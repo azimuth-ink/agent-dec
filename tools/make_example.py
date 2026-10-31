@@ -76,7 +76,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from dec_authority import (Authority, AuthorityStore, MemoryKeyProvider, cert_digest, jcs, sha,  # noqa: E402
                            salted_commitment, sign_approval)
-from verify_dec import resolve_pointer  # noqa: E402
+from runtime import disclose_field, dump, step_stem, unique  # noqa: E402  (the file-layout helpers, shared with the adapter)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 IMAGE = sha(b"example-image")
@@ -153,31 +153,6 @@ def write_methods(methods_dir: pathlib.Path) -> dict:
 def method_ref(methods_dir: pathlib.Path, name: str) -> dict:
     base, version = name.rsplit("-", 1)
     return {"ref": f"methods/{base}", "version": version, "digest": sha((methods_dir / f"{name}.json").read_bytes())}
-
-
-def dump(path: pathlib.Path, obj):
-    path.write_text(json.dumps(obj, indent=2, sort_keys=True))
-
-
-def step_stem(sid: str, attempt) -> str:
-    """File stem of a step certificate and its disclosure files: `<sid>` for
-    attempt 1 (or no attempt), `<sid>.attempt-<n>` for a retry — the
-    verifier's disclosure lookup follows the same rule."""
-    return sid if attempt in (None, 1) else f"{sid}.attempt-{attempt}"
-
-
-def unique(path: pathlib.Path, written: set, *suffixes) -> pathlib.Path:
-    """`path` unless this run already wrote it; then `<stem>.<suffix>.dec.json`
-    for the first free suffix (a second completion for one attempt:
-    `.reconciled`). Stale files from an earlier generation are overwritten."""
-    if path.name not in written:
-        return path
-    base = path.name[:-len(".dec.json")]
-    for sfx in suffixes:
-        cand = path.with_name(f"{base}.{sfx}.dec.json")
-        if cand.name not in written:
-            return cand
-    raise SystemExit(f"no free file name for {path}")
 
 
 class RunWriter:
@@ -274,12 +249,7 @@ class RunWriter:
         claim (H5): a per-field salt is added to the outputs disclosure file
         (`fields: {<pointer>: <salt>}`) and the field's commitment
         sha256(salt ‖ JCS(field)) is returned."""
-        fp = self.disclose / f"{step_stem(step_id, attempt)}-outputs.json"
-        d = json.loads(fp.read_text())
-        salt = secrets.token_hex(16)
-        d.setdefault("fields", {})[path] = salt
-        dump(fp, d)
-        return sha(salt.encode() + jcs(resolve_pointer(d["payload"], path)))
+        return disclose_field(self.disclose / f"{step_stem(step_id, attempt)}-outputs.json", path)
 
     def complete(self, run_id, step_id, status, out_payload, external_ref=None, **kw):
         """Completion evidence after an effect step (H4): `out_payload` is
