@@ -7,13 +7,19 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.12"]
+        include:
+          - python-version: "3.12"
+            langgraph: "0.2.60"          # the one leg that installs the optional extra (tests skip without it)
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: { python-version: "${{ matrix.python-version }}" }
       - run: pip install -r requirements-dev.txt
+      - name: LangGraph binding — install the pinned optional extra on this leg only (agent-dec[langgraph])
+        if: matrix.langgraph
+        run: pip install "langgraph==${{ matrix.langgraph }}"
 
-      - name: Unit and rule tests (pytest — schema, RFC 8785, steps 1b/1c/1d, conformance reading, authority gates 2b–2k, the regenerated example set, byte-flip, packaging)
+      - name: Unit and rule tests (pytest — schema, RFC 8785, steps 1b/1c/1d, conformance reading, authority gates 2b–2k, the regenerated example set, byte-flip, packaging, the runtime adapter, FlowRunner, the LangGraph binding on its leg)
         run: python3 -m pytest -q
 
       - name: Verify the canonical signed example (cargo-load-margin, no flow binding)

@@ -50,6 +50,7 @@ dec-make-example = "agent_dec.make_example:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+langgraph = ["langgraph==0.2.60"]
 
 # Single source of truth (the same pattern as azimuth-ink/polydiagram): the
 # canonical code stays in tools/ and the normative schema stays in
@@ -66,6 +67,7 @@ packages = ["src/agent_dec"]
 "tools/authority_demo.py" = "agent_dec/authority_demo.py"
 "tools/runtime.py" = "agent_dec/runtime.py"
 "tools/flow_runner.py" = "agent_dec/flow_runner.py"
+"tools/adapters/langgraph_binding.py" = "agent_dec/adapters/langgraph.py"
 "spec/schemas/dec.schema.json" = "agent_dec/schemas/dec.schema.json"
 
 [tool.hatch.build.targets.sdist]

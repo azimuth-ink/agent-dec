@@ -50,6 +50,9 @@ def test_force_include_covers_every_tool_and_schema():
     for tool in ("verify_dec", "dec_authority", "make_example", "authority_demo", "runtime", "flow_runner"):
         assert pairs[f"tools/{tool}.py"] == f"agent_dec/{tool}.py"
     assert pairs["spec/schemas/dec.schema.json"] == "agent_dec/schemas/dec.schema.json"
+    assert pairs["tools/adapters/langgraph_binding.py"] == "agent_dec/adapters/langgraph.py"
+    assert (REPO / "src" / "agent_dec" / "adapters" / "__init__.py").exists()
+    assert re.search(r'^langgraph = \["langgraph==\d+\.\d+\.\d+"\]$', PYPROJECT, re.M)     # the pinned optional extra
     assert pairs["dec-verify"] == "agent_dec.verify_dec:main"
     assert pairs["dec-authority"] == "agent_dec.dec_authority:main"
     assert pairs["dec-make-example"] == "agent_dec.make_example:main"
