@@ -9,6 +9,8 @@ story.
 
 ## [Unreleased]
 
+- CI: weekly `downstream.yml` (schedule + manual) installs flowtrace with this checkout and polydiagram@main as its companions and runs flowtrace's `make check`, then this repository's tests and diagram check — the mirror of flowtrace's `three-repo-latest` job (Wave 2 hand-back follow-up).
+
 ### 0.3.0-dev: runtime adapter (S4, 2026-10-31)
 
 Specification unchanged (`dec_version` stays `"0.2"`, `dec-trust/0.2`);

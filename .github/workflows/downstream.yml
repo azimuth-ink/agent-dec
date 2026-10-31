@@ -1,0 +1,35 @@
+name: downstream
+# Weekly mirror of flowtrace's three-repo job, run from this repository's side:
+# the companions' latest `main` plus *this* checkout, so that a change here
+# (schema, verifier, trust-bundle format, example set) surfaces in flowtrace's
+# gate before a release pins it. A failure here is a drift report against the
+# companions, not a broken pin of this repository. (flowtrace carries the same
+# job against polydiagram's and agent-dec's main; polydiagram the mirror of this one.)
+on:
+  schedule:
+    - cron: "41 6 * * 1"   # Mondays 06:41 UTC
+  workflow_dispatch:
+jobs:
+  flowtrace-against-this-checkout:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: siblings/agent-dec }
+      - uses: actions/checkout@v5
+        with: { repository: azimuth-ink/polydiagram, ref: main, path: siblings/polydiagram }
+      - uses: actions/checkout@v5
+        with: { repository: azimuth-ink/flowtrace, ref: main, path: flowtrace }
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Install flowtrace with this checkout and polydiagram@main as its companions (wheels, never -e)
+        working-directory: flowtrace
+        run: make dev SIBLINGS="$GITHUB_WORKSPACE/siblings" PIP_FLAGS=""
+      - name: Everything flowtrace's three-repo job runs
+        working-directory: flowtrace
+        run: make check SIBLINGS="$GITHUB_WORKSPACE/siblings"
+      - name: This checkout's own tests still pass with the companions present
+        working-directory: siblings/agent-dec
+        run: |
+          pip install -r requirements-dev.txt
+          python3 -m pytest -q
+          python3 tools/check_topology.py
