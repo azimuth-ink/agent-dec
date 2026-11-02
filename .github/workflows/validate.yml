@@ -1,5 +1,9 @@
 name: verify
 on: [push, pull_request]
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail: a `… | tee x.out` pipeline reports the verifier's exit status, not tee's.
+                  # GitHub's default for an undeclared shell is `bash -e` alone, which masks it (run #7, 2026-11-01).
 jobs:
   gates:
     runs-on: ubuntu-latest
