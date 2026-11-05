@@ -130,6 +130,11 @@ The manifest records the edge each step arrived by and the outcome and
 termination the run ended in; it does not say whether failing, degrading,
 blocking or cancelling was right (paper §6.4).
 
+*Erratum 2026-11-05.* `manifest.steps` MAY be empty: a run in which no step
+certificate was issued (its first effect step was denied) closes over its
+authorization members, is bound to the flow they name (FB3 reads them when
+no step certificate exists), and reads *absent*.
+
 ## Flow and trace binding — consistency rules (normative when the fields are present)
 
 - **FB1 (step ↔ declared step).** `subject.flow` present ⇒
@@ -366,7 +371,12 @@ previous attempt with `status ∈ {failed, reconciled}`; a retry after
 `retry-without-reconciliation`. Completion evidence records what the step
 reported and, when reconciled, what the external system reported; it does
 not prove the external effect occurred — only the external system can
-(paper §4.6.4).
+(paper §4.6.4). *Erratum 2026-11-05.* After an `unknown` that no
+`reconciled` completion resolves, the run takes the step's declared
+degradation path (`on_fail`; a failed termination when none is declared)
+and does not retry under the same key (B17). `attempt_id` counts
+executions, not decisions: a `deny` is chained under the attempt it
+refused and consumes no attempt number.
 
 ### Verification step 1d (effect evidence) — findings
 
@@ -382,6 +392,7 @@ parts:
 | (a) authorization | a `kind: authorization` member precedes the certificate with `decision: allow`, equal `idempotency_key_commitment` and `attempt_id`, `intended_inputs.commitment == inputs.commitment`, signed by a `policy_authorities[]` key; a `deny` followed by a certificate, or an `allow` for different intended inputs, is the same finding | `effect-without-authorization` |
 | (a) authorization | `decision.expiry`, when present, is not before the certificate's `issued_at` | `authorization-expired` |
 | (a) authorization | with the declaration: `decision.as_of ≥ issued_at − max_decision_age_s` (B16); without it: *unchecked* | `authorization-stale` |
+| (a) authorization | an `allow` that no step certificate follows for the same key and attempt (the step was cancelled, or the run closed, after its authorization; erratum 2026-11-05) — a `deny` followed by nothing is the refusal honoured | note `authorization-unconsumed` |
 | (b) approval | with `approval_ref`: the attestation is supplied and its digest matches (no approvals input: *unchecked*), it verifies against an `approvers[]` key whose `key_id` ≠ the step certificate's issuer `key_id` and ≠ any `method_correctness` attester for the method (B11) | `sod-violation` |
 | (b) approval | `intended_action.commitment == inputs.commitment` (B15) | `approval-payload-mismatch` |
 | (b) approval | the step's `issued_at` lies within `validity` | `authorization-expired` |
@@ -486,6 +497,15 @@ Applied after the rules above, each as an independent unit:
   ⇒ divergent (reason `gate-authority`, B12). The `on_exceed` keywords keep
   their earlier readings (`fail`: failed run; `flag`: divergent
   `loop-exceeded`); neither is read against `manifest.outcome`.
+  *Erratum 2026-11-05.* A `{to | outcome}` or `fail` exit is taken *in
+  place of* iteration `max + 1`, so a capped loop's count is `max`: a loop
+  step that is the run's last entry with count `max`, the run ending in its
+  `on_exceed` outcome (`fail` ≡ `{outcome: error}`), has taken that exit
+  (convergent by declaration; successors not absent); a count above `max`
+  keeps the readings above. A latched re-entry is by construction an
+  undeclared edge — every `to` edge is a step-graph edge, so every declared
+  path from the edge's target stays within its reach — which a runtime that
+  executes only declared edges cannot produce.
 - **Termination.** `termination ∈ {cancelled, expired}` with the
   termination recorded is convergent as far as the path goes: the steps
   that ran are read against the declaration as above, and the steps that
@@ -494,7 +514,13 @@ Applied after the rules above, each as an independent unit:
 - **Attempts collapse.** Consecutive entries with the same `flow_step`
   whose certificates share `subject.idempotency_key_commitment` and carry
   increasing `attempt_id` are one declared step for the reading; a count
-  above the declared `attempts.max` follows `on_exceed`.
+  above the declared `attempts.max` follows `on_exceed`. *Erratum
+  2026-11-05.* The authority refuses attempt `max + 1` (spec 02, gate 2i),
+  so the `on_exceed` edge is taken when attempt `max` has failed, in place
+  of the attempt the bound forbids: a count *reaching* `attempts.max`
+  whose run then ends in the `on_exceed` outcome (or continues at the
+  `on_exceed` step via `on_fail`) has taken that exit; a count above `max`
+  occurs only in an ungated chain and keeps the reading above.
 - **Cancellation propagation (binding B14).** With `--runs-dir`, a
   cancelled parent's children are checked as in step 1d(c); a
   `cancellation-not-propagated` finding makes the parent's reading
@@ -526,6 +552,16 @@ never more (refused at issuance; `flow-binding-mismatch` at verification).
 When the declared step carries no `nd_class`, any class may be issued and
 the certificate's class is the only class of record. The declaration bounds
 what a certificate may claim; it is not evidence that the claim is true.
+
+*Erratum 2026-11-05 — a failed replayable step.* An ND0 certificate is a
+replay claim only when the committed output is the method's own output for
+the committed inputs (a failure report in its place verifies
+`disclosed-mismatch`): a failed execution is certified ND0 only when the
+failure is the method's result — an effect step then records the failure
+on its completion evidence — and otherwise, if at all, as an attestation
+of that execution (class ND2 on that certificate, a `class-downgrade`
+under the declaration). The reference adapter refuses a replay claim
+without the method's output.
 
 ## Commitments & selective disclosure
 `salted-jcs-sha256`: commitment = sha256(salt ‖ JCS(payload)). Certificates
@@ -559,3 +595,12 @@ the s6 effect-step triple, the approval and reconciliation variants, the
 cancelled parent/child pair, and the negatives — each from its own
 generator function so that a unit's artifacts can be dropped without
 regenerating the others. No example digest is ever written by hand.
+
+*Erratum 2026-11-05.* The contract above is the *receiving* form; the
+reference adapter of software 0.3.0 (`agent_dec.runtime.Recorder`,
+`docs/runtime-adapter.md`) also offers the *executing* form,
+`step(step_id, fn, inputs, …)`, which calls the step's callable between the
+two boundaries, `method` and class defaulting to the declared step's. A
+declared flow declares no data flow: a step's inputs are whatever the
+hosting runtime handed it at its boundary, and disclosure is per field of
+that object.
