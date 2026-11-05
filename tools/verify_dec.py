@@ -50,6 +50,11 @@ Implements the verification procedure from the companion paper (§5):
             not before issued_at, else `authorization-expired`; with the
             declaration's max_decision_age_s, as_of is within that age of
             issued_at (B16), else `authorization-stale`, UNCHECKED without it.
+            An allow that no step certificate follows for the same key and
+            attempt (the step was cancelled, or the run closed, after its
+            authorization) is the informational note
+            `authorization-unconsumed` (erratum 2026-11-05); a deny followed
+            by nothing is the refusal honoured and is not noted.
         (b) approval: when the decision cites a human_approval, the
             attestation is supplied (approvals/<digest hex>.json beside the
             chain, or --approvals), its digest matches approval_ref, it
@@ -631,7 +636,18 @@ def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termina
     expired, when recorded, leaves the unrun steps not absent; a
     cancellation-propagation finding on the parent makes it divergent. These
     rules read the manifest; without one they have nothing to read and are
-    not reported as passed."""
+    not reported as passed.
+
+    Erratum 2026-11-05 (the exits a bound provides are taken in place of
+    the execution they forbid): a loop step that is the run's last entry
+    with count == bound.max, the run ending in its on_exceed outcome
+    (`fail` reads as {outcome: error}), has taken that exit — convergent by
+    declaration, its primary successors not absent; a count above bound.max
+    keeps the readings above. Likewise an effect step whose collapsed count
+    reaches attempts.max and whose run then ends in its on_exceed outcome
+    (or continues at its on_exceed step via on_fail) has taken that exit;
+    the authority refuses attempt max + 1 (gate 2i), so a count above the
+    bound occurs only in an ungated chain and is read as before."""
     ids, kinds, adj, forward, back, reach, by_id = _dag(flow_doc)
     primary = {}
     for i, s in enumerate(flow_steps(flow_doc)):
@@ -665,8 +681,14 @@ def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termina
         bound = by_id[L].get("bound") or {}
         mx, on_exceed = bound.get("max"), bound.get("on_exceed", "flag")
         n = count.get(L, 0)
-        if isinstance(mx, int) and n > mx:
-            kind, value = _target(on_exceed)
+        kind, value = _target(on_exceed)
+        if isinstance(mx, int) and n == mx and ran and ran[-1] == L and kind == "outcome" and outcome == value:
+            # the cap taken in place of iteration max + 1 (erratum 2026-11-05): the loop step is the run's
+            # last entry and the run ended in the declared on_exceed outcome (`fail` reads as {outcome: error})
+            degraded.append(f"{L} -> outcome {value} (bound.on_exceed{': fail' if on_exceed == 'fail' else ''} "
+                            f"at bound.max {mx})")
+            exits.append((L, "bound.on_exceed"))
+        elif isinstance(mx, int) and n > mx:
             if on_exceed == "fail":
                 failed.append(f"loop-exceeded: {L} ran {n} times > bound.max {mx} (on_exceed: fail)")
             elif kind == "outcome":
@@ -736,21 +758,23 @@ def conformance_reading(flow_doc: dict, realized: list, *, outcome=None, termina
             continue
         attempts = by_id[fs].get("attempts") if isinstance(by_id[fs].get("attempts"), dict) else None
         mx = attempts.get("max") if attempts else None
-        if isinstance(mx, int) and e["attempts"] > mx:
+        if isinstance(mx, int) and e["attempts"] >= mx:
             kind, value = _target(attempts.get("on_exceed"))
+            over = e["attempts"] > mx                       # beyond the bound: only an ungated chain gets here (gate 2i)
+            last_in_flow = i == len(entries) - 1 or all(x["flow_step"] not in kinds for x in entries[i + 1:])
             if kind == "outcome":
-                if outcome == value and (i == len(entries) - 1 or all(x["flow_step"] not in kinds for x in entries[i + 1:])):
+                if outcome == value and last_in_flow:        # the exit taken, at the bound (erratum 2026-11-05) or beyond it
                     degraded.append(f"{fs} -> outcome {value} (attempts.on_exceed after {e['attempts']} attempts)")
                     exits.append((fs, "attempts.on_exceed"))
-                else:
+                elif over:
                     divergent.append(f"attempts-exceeded: {fs} ran {e['attempts']} attempts > attempts.max {mx} and the run "
                                      f"did not end in the declared on_exceed outcome {value} (outcome: {outcome})")
-            elif kind == "to":
+            elif kind == "to":                               # at the bound, a taken {to} edge is the via: on_fail entry read above
                 nxt = entries[i + 1] if i + 1 < len(entries) else None
-                if not (nxt and nxt["flow_step"] == value and nxt["via"] == "on_fail"):
+                if over and not (nxt and nxt["flow_step"] == value and nxt["via"] == "on_fail"):
                     divergent.append(f"attempts-exceeded: {fs} ran {e['attempts']} attempts > attempts.max {mx} and the run "
                                      f"did not continue at the declared on_exceed step {value} via on_fail")
-            else:
+            elif over:
                 divergent.append(f"attempts-exceeded: {fs} ran {e['attempts']} attempts > attempts.max {mx} (no on_exceed declared)")
     if children_ok is False:
         divergent.append("cancellation-not-propagated: a child run of this cancelled parent was not cancelled or "
@@ -1016,10 +1040,18 @@ def main(argv=None):
                 internal_ok = False
                 fail("run.dec.json", "flow-binding-mismatch",
                      "(run-binding) step certificates carry subject.flow but the run certificate does not")
-            if "flow" in rs and not bound:
+            if "flow" in rs and not bound and steps:
                 internal_ok = False
                 fail("run.dec.json", "flow-binding-mismatch",
                      "(run-binding) run certificate carries subject.flow but no step certificate does")
+            if "flow" in rs and not steps:                     # an empty manifest (erratum 2026-11-05): the binding
+                for p, c, k in members:                        # carriers are the evidence members the run closed over
+                    s = c["subject"]
+                    if k != "step" and "flow" in s and (s["flow"]["id"], s["flow"]["version"]) != (rs["flow"]["id"], rs["flow"]["version"]):
+                        internal_ok = False
+                        fail(p.name, "flow-binding-mismatch",
+                             f"(run-binding) subject.flow {s['flow']['id']}@{s['flow']['version']} != run certificate's "
+                             f"{rs['flow']['id']}@{rs['flow']['version']}")
             if rs.get("trace_id") and rs["run_id"] != rs["trace_id"]:
                 note("explicit-run-id", "run.dec.json",
                      f"run_id '{rs['run_id']}' differs from trace_id '{rs['trace_id']}' (asserts a declared explicit run id; not a failure)")
@@ -1428,6 +1460,26 @@ def main(argv=None):
                             f"status failed | reconciled (binding B17; completions seen for attempt {attempt - 1}: {seen})")
         parts.append(f"(d) completion/attempts checked on {len(effect_steps)} effect step(s)")
         effect_summary = "; ".join(parts)
+    # (a), continued — an allow that no step certificate follows (erratum 2026-11-05): the step did not run after
+    # its authorization (cancelled, or the run closed first). Informational: the chain is intact and the external
+    # effect is not evidenced either way. A deny followed by nothing is the refusal honoured and is not noted.
+    unconsumed = 0
+    for q, d in authorizations:
+        if d["decision"]["decision"] != "allow":
+            continue
+        sid, key, attempt = effect_ident(d)
+        followed = [c for p, c in steps if c["chain"]["position"] > d["chain"]["position"]
+                    and (effect_ident(c) == (sid, key, attempt) if key else c["subject"]["step_id"] == sid)]
+        if not followed:
+            unconsumed += 1
+            note("authorization-unconsumed", q.name,
+                 f"allow for {sid}" + (f" attempt {attempt}" if attempt else "") +
+                 " is not followed by a step certificate for the same key and attempt: the step did not run after "
+                 "its authorization (cancelled, or the run closed first); the external effect is not evidenced either way")
+    if unconsumed:
+        if not effect_steps:
+            effect_summary = "no effect step certificate in this run"
+        effect_summary += f"; (a) {unconsumed} authorization(s) not followed by a certificate (noted)"
     print(f"effect evidence (step 1d): {effect_summary}")
     print(f"grants and children (step 1d(c)): {'; '.join(grant_parts)}")
 

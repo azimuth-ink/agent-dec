@@ -9,6 +9,13 @@ story.
 
 ## [Unreleased]
 
+- **Erratum 2026-11-05 (second pass; the ten under-specifications the runtime adapter exposed, S4 hand-back §6).** Specification text: spec/01 and the paper gain one sentence per item; `dec_version` stays `"0.2"`; the signed example set is byte-identical. Code, each with a test:
+  - Verifier, conformance reading: the exit a `bound.on_exceed {outcome}` / `fail` provides is read *at the cap* — a loop step that is the run's last entry with count `max` and the run ending in that outcome has taken it (convergent by declaration; previously `absent`); an effect step whose attempts reach `attempts.max` and whose run then ends in its `on_exceed` outcome has taken that exit (the authority refuses attempt `max + 1`, so the former `> max` rule could never fire in a gated chain); readings above the bound unchanged.
+  - Verifier, step 1d(a): an `allow` not followed by a step certificate for the same key and attempt is the informational note `authorization-unconsumed`.
+  - Verifier + schema + authority: `manifest.steps` may be empty — a run whose only members are authorization evidence (first effect step denied) closes, is bound to the flow those members name (FB3 reads the evidence members when there are no step certificates), and reads `absent`.
+  - Runtime adapter: an ND0 step that fails or times out without supplying the method's output (`StepFailed(outputs=…)` / `Timeout(outputs=…)`) is refused with `AdapterError` instead of being issued a replay claim that would verify `disclosed-mismatch`; `StepFailed.outputs_supplied`. `FlowRunner` closes a run that chained any member.
+  - `docs/runtime-adapter.md`: "Six rules the first build left unstated".
+- CI: `validate.yml` declares `shell: bash` (`-eo pipefail`) so piped assertions see the verifier's exit status (GitHub's undeclared-shell default masked it; first hosted run).
 - CI: weekly `downstream.yml` (schedule + manual) installs flowtrace with this checkout and polydiagram@main as its companions and runs flowtrace's `make check`, then this repository's tests and diagram check — the mirror of flowtrace's `three-repo-latest` job (Wave 2 hand-back follow-up).
 
 ### 0.3.0-dev: runtime adapter (S4, 2026-10-31)

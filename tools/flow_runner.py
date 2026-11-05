@@ -288,7 +288,7 @@ class FlowRunner:
             if path and path[-1] == sid and len(rec.certs) == n_before:
                 path.pop()                                             # the interrupted step issued no certificate
         except Exception:                                              # a defect in a callable or a gate refusal: close, then surface
-            if rec.certs:
+            if rec.members:                                            # anything chained closes (an empty manifest is a run, erratum 2026-11-05)
                 rec.close(outcome=self._error_outcome(), termination="failed", via=self._via(via))
             raise
         else:

@@ -281,6 +281,24 @@ def test_attempts_exceeded_follows_on_exceed(degraded_flow):
     assert "attempts-exceeded: s6 ran 4 attempts > attempts.max 3 and the run did not continue at the declared on_exceed step s5 via on_fail" in r["divergent"]
 
 
+def test_attempts_exit_taken_at_the_bound(degraded_flow):
+    """Erratum 2026-11-05: gate 2i refuses attempt max + 1, so in a gated
+    chain the on_exceed edge is taken when attempt max has failed — the
+    count reaches the bound and the run ends in the declared outcome (or
+    continues at the declared step via on_fail)."""
+    r = read(degraded_flow, s6_entries(3), outcome="error", termination="completed")
+    assert r["reading"] == "convergent" and r["absent"] == [], r
+    assert r["degraded"] == ["s6 -> outcome error (attempts.on_exceed after 3 attempts)"]
+    r = read(degraded_flow, s6_entries(3), outcome="allow")           # the third attempt completed: no exit, nothing noted
+    assert r["reading"] == "convergent" and r["degraded"] == []
+    r = read(degraded_flow, s6_entries(2), outcome="error")           # below the bound: the outcome is not the exit's
+    assert r["degraded"] == []
+    flow = copy.deepcopy(degraded_flow)
+    flow["spec"]["steps"][5]["attempts"]["on_exceed"] = {"to": "s5"}
+    r = read(flow, s6_entries(3) + [{"step_id": "s5", "flow_step": "s5", "via": "on_fail"}], outcome="allow")
+    assert "s6 -> s5 (attempts.on_exceed)" in r["degraded"] and "attempts-exceeded" not in "".join(r["divergent"])
+
+
 def test_repeats_without_a_shared_key_do_not_collapse(degraded_flow):
     entries = s6_entries(1) + [{"step_id": "s6", "flow_step": "s6", "via": "primary", "key": da.sha(b"other"), "attempt": 1}]
     r = read(degraded_flow, entries, outcome="allow")

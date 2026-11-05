@@ -147,15 +147,69 @@ def test_attempts_exhausted_takes_attempts_on_exceed(factory, tmp_path, capsys):
     rc, o = verify(capsys, tmp_path / "run", "--require-convergent")
     assert rc == 0, o
     assert "realized: s1 s2 s3 s4 s5 s6×3" in o and "reading:  convergent" in o and "FINDING" not in o
+    # the exit is read at the bound (erratum 2026-11-05), not by s6 happening to be the last declared step
+    assert "degraded: s6 -> outcome error (attempts.on_exceed after 3 attempts)" in o
 
 
-def test_unknown_completion_is_not_retried(factory, tmp_path):
-    def hang(i):
-        raise rt.Timeout("timeout")
+def test_denied_first_step_closes_with_an_empty_manifest(factory, tmp_path, capsys):
+    """Erratum 2026-11-05: a run whose only member is the deny of its first
+    effect step still closes — the manifest is empty, the run certificate is
+    bound to the flow the deny names, and the reading is absent."""
+    steps = quote_steps()
+    steps["s1"] = StepImpl(steps["s1"].fn, "ND0", method=steps["s1"].method, policy=deny)
+    r = FlowRunner(CANON, steps, factory, default_outcome="allow").run(TRIGGER)
+    assert r.path == ["s1"] and r.certificates == [] and (r.outcome, r.termination) == ("error", "failed")
+    assert r.run["manifest"]["steps"] == [] and r.run["subject"]["flow"] == {"id": "quote-issue", "version": "2.1.0"}
+    assert [n for n, _ in r.recorder.members] == ["authorization-s1.dec.json"]
+    rc, o = verify(capsys, tmp_path / "run")
+    assert rc == 0 and "0 steps, chain intact" in o and "decision=deny" in o and "FINDING" not in o and "NOTE" not in o, o
+    assert "realized: (empty)" in o and "reading:  absent(declared-not-run: s1 s2 s3 s4 s5 s6)" in o
+
+
+def test_allow_not_followed_by_a_certificate_is_noted(factory, tmp_path, capsys):
+    """Erratum 2026-11-05: an allow with no certificate after it (the step
+    was cancelled after its authorization) is the informational note
+    authorization-unconsumed — not a finding; the evidence verdict stands."""
+    def stop(i):
+        raise rt.Cancelled("operator stop")
+    r = FlowRunner(CANON, quote_steps(s6=stop), factory, default_outcome="allow").run(TRIGGER)
+    assert (r.outcome, r.termination, r.path) == (None, "cancelled", ["s1", "s2", "s3", "s4", "s5"])
+    assert [n for n, _ in r.recorder.members][-2:] == ["step-s5.dec.json", "authorization-s6.dec.json"]
+    rc, o = verify(capsys, tmp_path / "run", "--require-convergent")
+    assert rc == 0 and "FINDING" not in o, o
+    assert "NOTE      authorization-unconsumed authorization-s6.dec.json: allow for s6 attempt 1 is not followed by a step certificate" in o
+    assert "(a) 1 authorization(s) not followed by a certificate (noted)" in o and "reading:  convergent" in o
+
+
+def test_nd0_failure_without_the_methods_output_is_refused(factory, tmp_path):
+    """Erratum 2026-11-05: a failure report is not a replayable output. An
+    ND0 step that fails must commit to the method's own output
+    (StepFailed(outputs=...)); without it the adapter refuses to issue a
+    replay claim that would verify disclosed-mismatch."""
+    def crash(i):
+        raise rt.StepFailed("limits service unreachable")                    # no outputs: nothing replayable to commit to
+    steps = quote_steps()
+    steps["s4"] = StepImpl(crash, "ND0")                                     # method: the declared step's
+    with pytest.raises(rt.AdapterError, match="ND0 step failed without an output to commit to"):
+        FlowRunner(CANON, steps, factory, default_outcome="allow").run(TRIGGER)
+
+
+def test_unknown_completion_is_not_retried(factory, tmp_path, capsys):
+    def hang(i):                                                             # the envelope was computed; the send timed out
+        raise rt.Timeout("timeout", outputs={"envelope": {"to": i["customer_ref"], "document_id": i["document_id"], "channel": "email"}})
     r = FlowRunner(CANON, quote_steps(s6=hang), factory, default_outcome="allow").run(TRIGGER)
     assert len(r.certificates) == 6 and r.recorder.members[-1][1]["status"] == "unknown"
     assert (r.outcome, r.termination) == ("error", "failed")
     assert r.notes == ["s6: completion unknown", "s6: failed with no on_fail declared; the run fails"]
+    rc, o = verify(capsys, tmp_path / "run")                                 # the ND0 step still replays: it committed to its output
+    assert rc == 0 and "verified-replayed  s6" in o and "status=unknown" in o, o
+
+
+def test_timeout_without_the_methods_output_is_refused_on_an_nd0_step(factory, tmp_path):
+    def hang(i):
+        raise rt.Timeout("timeout")                                          # nothing replayable to commit to
+    with pytest.raises(rt.AdapterError, match="ND0 step failed without an output to commit to"):
+        FlowRunner(CANON, quote_steps(s6=hang), factory, default_outcome="allow").run(TRIGGER)
 
 
 # --- the runner's own refusals ------------------------------------------------------------------------
@@ -277,8 +331,10 @@ def test_loop_on_exceed_fail_ends_the_run_failed(tmp_path, capsys):
     r, loop_registry = run_loop("fail", tmp_path, 400000)
     assert r.path == ["s1", "s2", "s1", "s2"] and (r.outcome, r.termination) == ("error", "failed")
     assert r.notes == ["loop-exceeded: s2 would begin iteration 3 > bound.max 2", "s2 -> outcome error (bound.on_exceed: fail)"]
-    rc, o = run_verifier(capsys, "--dir", tmp_path / "loop-run", "--flow-registry", loop_registry, "--methods", METHODS)
+    rc, o = run_verifier(capsys, "--dir", tmp_path / "loop-run", "--flow-registry", loop_registry, "--methods", METHODS, "--require-convergent")
     assert rc == 0 and "RUN VERDICT: verified" in o and "termination: failed" in o, o
+    # the cap taken in place of iteration 3 reads as the declared exit (erratum 2026-11-05), not as s3 absent
+    assert "degraded: s2 -> outcome error (bound.on_exceed: fail at bound.max 2)" in o and "reading:  convergent" in o
 
 
 def test_loop_on_exceed_to_continues_via_on_fail(tmp_path, capsys):
@@ -295,8 +351,9 @@ def test_loop_on_exceed_outcome_ends_the_run_in_that_outcome(tmp_path, capsys):
     r, loop_registry = run_loop({"outcome": "review"}, tmp_path, 400000)
     assert r.path == ["s1", "s2", "s1", "s2"] and (r.outcome, r.termination) == ("review", "completed")
     assert r.notes == ["loop-exceeded: s2 would begin iteration 3 > bound.max 2", "s2 -> outcome review (bound.on_exceed)"]
-    rc, o = run_verifier(capsys, "--dir", tmp_path / "loop-run", "--flow-registry", loop_registry, "--methods", METHODS)
+    rc, o = run_verifier(capsys, "--dir", tmp_path / "loop-run", "--flow-registry", loop_registry, "--methods", METHODS, "--require-convergent")
     assert rc == 0 and "RUN VERDICT: verified" in o and "outcome: review" in o, o
+    assert "degraded: s2 -> outcome review (bound.on_exceed at bound.max 2)" in o and "reading:  convergent" in o
 
 
 def test_repeat_off_a_loop_cycle_is_refused(tmp_path):

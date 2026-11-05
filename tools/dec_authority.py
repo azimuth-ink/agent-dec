@@ -919,7 +919,10 @@ class Authority:
         _, head, members = self._chains[run_id]
         certs = [m for m in members if "kind" not in m]              # manifest.steps[] lists step certificates only
         subject = {"run_id": run_id}
-        bound = [c for c in certs if "flow" in c["subject"]]
+        # the run's flow binding comes from every member that carries one (erratum 2026-11-05: a run whose only
+        # members are authorization evidence — its first effect step was denied — closes with an empty manifest
+        # and is still bound to the flow those members name)
+        bound = [c for c in members if "flow" in c["subject"]]
         resolved = None
         if bound:
             flows = {(c["subject"]["flow"]["id"], c["subject"]["flow"]["version"]) for c in bound}

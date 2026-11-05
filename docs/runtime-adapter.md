@@ -32,6 +32,42 @@ reported afterwards. The policy decision itself comes from a caller's
 callable and nothing here describes making it. Keys stay file-grade:
 `KeyProvider` is the seam a KMS-backed authority implements (ADR-0004).
 
+### Six rules the first build left unstated (erratum 2026-11-05)
+
+Each is now one sentence in the paper or spec (hand-back §6); this is what
+the adapter does about it.
+
+- **A failed replayable step.** An ND0 step's certificate is a replay claim
+  only when the committed output is the method's own output for those
+  inputs. `StepFailed(outputs=…)` / `Timeout(outputs=…)` supply it (for an
+  effect step the failure goes on the completion); raised without one on
+  an ND0 step, the adapter refuses with `AdapterError` rather than issue a
+  certificate that would verify `disclosed-mismatch`. An execution that
+  produced no such output is certified, if at all, as an attestation —
+  `klass="ND2"` with the environment an attestation names.
+- **After an unresolved `unknown`.** The runner takes the step's `on_fail`
+  (or ends the run failed when none is declared) and does not retry under
+  the same key; `unknown` is not evidence that the effect did not happen.
+- **A run with no step certificate.** A run whose first effect step was
+  denied (or that was cancelled before any step ran) closes with an empty
+  manifest; its evidence is the authorization member(s), the run
+  certificate is bound to the flow they name, and the reading is `absent`.
+- **Inputs of a declared step** are whatever the hosting runtime handed the
+  step at its boundary — the runner passes the accumulated state, the
+  LangGraph binding the node's state; disclosure is per field of that
+  object.
+- **`attempt_id` counts executions, not decisions.** A `deny` is chained
+  under the attempt it refused and consumes no attempt number; nothing
+  follows it.
+- **An `allow` with no certificate after it** (the step was cancelled, or
+  the run closed, after its authorization) is reported by the verifier as
+  the informational note `authorization-unconsumed`, never a finding.
+
+The exits a bound provides are taken *in place of* the execution they
+forbid: the runner never begins iteration `bound.max + 1` nor attempt
+`attempts.max + 1` (the authority would refuse the latter), and the
+verifier reads the exit at the bound (same erratum).
+
 ## API (the whole surface)
 
 ```python

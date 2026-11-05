@@ -398,7 +398,8 @@
             },
             "steps": {
               "type": "array",
-              "minItems": 1,
+              "minItems": 0,
+              "description": "One entry per step certificate in chain order. Empty (erratum 2026-11-05) for a run in which no step certificate was issued — its first effect step was denied, or it was cancelled before any step ran: the run's evidence is then its authorization members, and the manifest records only the closure (outcome, termination).",
               "items": {
                 "type": "object",
                 "additionalProperties": false,

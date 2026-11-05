@@ -177,6 +177,29 @@ def test_loop_on_exceed_in_object_form_reads_like_on_fail():
     assert yaml is not None
 
 
+def test_loop_cap_taken_in_place_of_iteration_max_plus_one():
+    """Erratum 2026-11-05: a hard-capped runtime never begins iteration
+    max + 1 — the {outcome} / fail exit is taken in its place, so the loop
+    step's count is max and it is the run's last entry."""
+    from test_conformance import LOOP_FLOW
+    flow = copy.deepcopy(LOOP_FLOW)
+    flow["spec"]["steps"][2]["bound"]["on_exceed"] = {"outcome": "error"}
+    capped = "s1 s2 s3 s2 s3 s2 s3"                                   # s3 ran 3 times = bound.max, last entry
+    r = read(flow, capped, outcome="error", termination="completed")
+    assert r["reading"] == "convergent", r
+    assert r["degraded"] == ["s3 -> outcome error (bound.on_exceed at bound.max 3)"] and r["absent"] == []
+    r = read(flow, capped, outcome="allow")                            # within the bound, the run just stopped: s4 s5 absent
+    assert r["reading"] == "absent" and r["absent"] == ["s4", "s5"] and r["degraded"] == []
+    r = read(flow, "s1 s2 s3 s2 s3", outcome="error")                 # below the bound there is no exceedance to exit on
+    assert r["reading"] == "absent" and r["degraded"] == []
+    flow["spec"]["steps"][2]["bound"]["on_exceed"] = "fail"           # fail ≡ {outcome: error} at the cap …
+    r = read(flow, capped, outcome="error", termination="failed")
+    assert r["reading"] == "convergent" and r["degraded"] == ["s3 -> outcome error (bound.on_exceed: fail at bound.max 3)"]
+    assert read(flow, capped + " s2 s3", outcome="error")["reading"] == "failed-run"     # … and keeps its reading beyond it
+    flow["spec"]["steps"][2]["bound"]["on_exceed"] = "flag"
+    assert read(flow, capped, outcome="error")["reading"] == "absent"  # flag declares no exit
+
+
 def test_wave2_tuple_input_still_works(canon_flow):
     r = vd.conformance_reading(canon_flow, [("s1", "s1"), ("s2", "s2"), ("x", None)])
     assert r["reading"] == "divergent" and vd.realized_text(r) == "s1 s2 [x]"

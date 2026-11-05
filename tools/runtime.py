@@ -77,13 +77,17 @@ class StepFailed(Exception):
     example's s5 attests its failed render that way), or, for an effect
     step whose computation succeeded and whose action failed, the computed
     outputs (an ND0 effect step stays replayable that way; the report goes
-    on the completion). After the certificate is issued the exception is
-    re-raised with `cert` attached, so a runner can take the declared edge."""
+    on the completion). The default is refused for an ND0 step: a report is
+    not the method's output and would not replay (erratum 2026-11-05;
+    `Recorder._replayable_failure`). After the certificate is issued the
+    exception is re-raised with `cert` attached, so a runner can take the
+    declared edge."""
 
     def __init__(self, message: str = "step failed", outputs: Optional[dict] = None, report: Optional[dict] = None):
         super().__init__(message)
         self.message = message
         self.report = report if report is not None else {"error": message}
+        self.outputs_supplied = outputs is not None
         self.outputs = outputs if outputs is not None else self.report
         self.cert = None
 
@@ -446,10 +450,27 @@ class Recorder:
         try:
             outputs = fn(inputs)
         except StepFailed as e:
+            self._replayable_failure(step_id, klass, evidence_type, e.outputs if e.outputs_supplied else None)
             e.cert = self._certify(step_id, inputs, e.outputs, **cert_kw)
             raise
         cert = self._certify(step_id, inputs, outputs, **cert_kw)
         return outputs, cert
+
+    @staticmethod
+    def _replayable_failure(step_id: str, klass: str, evidence_type, outputs) -> None:
+        """Erratum 2026-11-05 (spec/01 "Nondeterminism levels"): a replayable
+        step's failure is a replay claim only when the committed output is
+        the method's own output for these inputs — `StepFailed(outputs=…)`
+        / `Timeout(outputs=…)` supply it, and an effect step records the
+        failure on its completion. A failure report in its place would
+        verify `disclosed-mismatch`; the adapter refuses to issue it. An
+        execution that produced no such output is certified, if at all, as
+        an attestation (ND2, with the environment an attestation names)."""
+        if klass == "ND0" and evidence_type in (None, "replay_recipe") and outputs is None:
+            raise AdapterError(f"{step_id}: an ND0 step failed without an output to commit to; a failure report is not "
+                               "replayable. Raise StepFailed(outputs=<the method's output for these inputs>) — the "
+                               "failure then rides on the degradation path (or, for an effect step, its completion) — "
+                               "or certify the execution as an attestation (ND2)")
 
     def authorize(self, step_id: str, inputs, policy: Callable[[PolicyRequest], dict], *, attempt: int = 1,
                   approval: Optional[dict] = None, idempotency_key: Optional[str] = None) -> dict:
@@ -540,9 +561,11 @@ class Recorder:
                 external_ref = getattr(outputs, "external_ref", None)
             except StepFailed as e:
                 outputs, status, report = e.outputs, "failed", e.report
+                self._replayable_failure(step_id, klass, evidence_type, outputs if e.outputs_supplied else None)
             except (Timeout, TimeoutError) as e:
                 report = getattr(e, "report", None) or {"error": str(e) or "timeout"}
                 outputs = getattr(e, "outputs", None)
+                self._replayable_failure(step_id, klass, evidence_type, outputs)
                 outputs, status = (outputs if outputs is not None else report), "unknown"
             a.outputs = outputs
             a.certificate = self._certify(step_id, inputs, outputs, attempt=attempt, **cert_kw)
